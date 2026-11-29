@@ -3,6 +3,7 @@
 !/.gitignore
 !/.gitattributes
 !/chargement_donnees.Rmd
+!/nouveau_rmarkdown_cheik.Rmd
 !/R/
 /R/*
 !/R/00_theme.R

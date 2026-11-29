@@ -1,0 +1,751 @@
+---
+title: "Prévision de la consommation électrique journalière"
+author: "YATABARE Cheikna Amala"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    number_sections: true
+---
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(message = FALSE, warning = FALSE, fig.width = 9, fig.height = 4.5)
+```
+
+# Préparation
+
+## Packages
+
+```{r packages}
+library(readr)
+library(dplyr)
+library(tseries)    # adf.test
+library(forecast)   # Arima, auto.arima, fourier, checkresiduals
+library(timeDate)   # jours fériés mobiles
+library(prophet)
+```
+
+## Données
+
+```{r donnees}
+conso_journaliere <- read_csv("data/raw/conso_journaliere.csv")
+data  <- conso_journaliere |> select(date, consommation)
+dates <- as.Date(conso_journaliere$date)
+
+# Série journalière avec saisonnalité hebdomadaire (s = 7)
+base7 <- ts(conso_journaliere$consommation, frequency = 7)
+n     <- length(base7)
+```
+
+## Variables calendaires
+
+```{r calendrier}
+annees <- as.numeric(unique(format(dates, "%Y")))
+
+# Fériés fixes
+fixes <- c("01-01", "05-01", "05-08", "07-14", "08-15", "11-01", "11-11", "12-25")
+feries_fixes <- as.Date(unlist(lapply(annees, function(a) paste0(a, "-", fixes))))
+
+# Fériés mobiles (liés à Pâques)
+feries_mobiles <- as.Date(c(EasterMonday(annees), Ascension(annees), PentecostMonday(annees)))
+
+ferie <- as.integer(dates %in% c(feries_fixes, feries_mobiles))
+noel  <- as.integer(format(dates, "%m-%d") >= "12-24" | format(dates, "%m-%d") <= "01-01")
+aout  <- as.integer(format(dates, "%m") == "08")
+```
+
+# Analyse exploratoire
+
+On note $X_t$ la consommation moyenne du jour $t$ (en MW), $t = 1, \dots, n$.
+
+```{r serie-brute}
+plot(conso_journaliere$consommation, type = "l",
+     xlab = "Jour", ylab = "Consommation (MW)", main = "Consommation journalière")
+```
+
+**Autocorrélation (ACF)** au retard $h$ : la corrélation entre $X_t$ et $X_{t-h}$,
+
+$$
+\rho(h) = \frac{\gamma(h)}{\gamma(0)}, \qquad
+\hat{\gamma}(h) = \frac{1}{n}\sum_{t=h+1}^{n} (X_t - \bar{X})(X_{t-h} - \bar{X}).
+$$
+
+**Autocorrélation partielle (PACF)** au retard $h$ : la corrélation entre $X_t$ et $X_{t-h}$ une fois retiré l'effet linéaire de $X_{t-1}, \dots, X_{t-h+1}$. C'est le dernier coefficient $\phi_{hh}$ de la régression
+
+$$
+X_t = \phi_{h1} X_{t-1} + \dots + \phi_{hh} X_{t-h} + \varepsilon_t .
+$$
+
+Sous l'hypothèse d'un bruit blanc, $\hat{\rho}(h) \approx \mathcal{N}(0, 1/n)$ : les bandes en pointillé valent $\pm 1{,}96/\sqrt{n}$.
+
+Si l'ACF décroît très lentement ou présente des pics réguliers (tous les 7 jours, tous les 365 jours), c'est le signe d'une tendance ou d'une saisonnalité, donc d'une série non stationnaire.
+
+```{r acf-brute}
+acf(conso_journaliere$consommation, lag.max = 60)
+pacf(conso_journaliere$consommation, lag.max = 60)
+```
+
+**Stationnarité (au sens faible)** : $\mathbb{E}[X_t] = \mu$ ne dépend pas de $t$, $\operatorname{Var}(X_t) = \sigma^2 < \infty$, et $\operatorname{Cov}(X_t, X_{t-h}) = \gamma(h)$ ne dépend que de $h$. Les modèles ARMA demandent cette hypothèse.
+
+**Test de Dickey-Fuller augmenté (ADF)** : on estime la régression
+
+$$
+\Delta X_t = \alpha + \beta t + \gamma X_{t-1} + \sum_{i=1}^{k} \delta_i \, \Delta X_{t-i} + \varepsilon_t,
+\qquad \Delta X_t = X_t - X_{t-1},
+$$
+
+et on teste
+
+$$
+H_0 : \gamma = 0 \ \text{(racine unitaire, non stationnaire)} \quad \text{contre} \quad H_1 : \gamma < 0 \ \text{(stationnaire)}.
+$$
+
+La statistique $\hat{\gamma} / \widehat{\mathrm{se}}(\hat{\gamma})$ suit la loi de Dickey-Fuller (et non une loi de Student). Si la p-valeur est supérieure à 5 %, on ne rejette pas $H_0$.
+
+```{r adf-brute}
+adf.test(conso_journaliere$consommation)
+```
+
+La série brute n'est pas stationnaire.
+
+# Stationnarisation
+
+On utilise l'opérateur retard $B$, défini par $B X_t = X_{t-1}$ (donc $B^s X_t = X_{t-s}$), et l'opérateur de différenciation saisonnière de période $s$ :
+
+$$
+\nabla_s X_t = (1 - B^s) X_t = X_t - X_{t-s}.
+$$
+
+Si $X_t = m_t + S_t + \varepsilon_t$ avec $S_{t} = S_{t-s}$ (saisonnalité de période $s$), alors $\nabla_s X_t = (m_t - m_{t-s}) + (\varepsilon_t - \varepsilon_{t-s})$ : la composante saisonnière disparaît, et une tendance linéaire devient une constante.
+
+## Différenciation annuelle (lag 365)
+
+$$
+Y_t = \nabla_{365} X_t = X_t - X_{t-365}.
+$$
+
+```{r diff-365}
+diff_conso_1 <- diff(data$consommation, lag = 365, differences = 1)
+plot(diff_conso_1, type = "l", main = "Série différenciée (lag 365)")
+acf(diff_conso_1)
+pacf(diff_conso_1)
+```
+
+## Seconde différenciation (lag 30)
+
+$$
+Z_t = \nabla_{30} Y_t = (1 - B^{30})(1 - B^{365}) X_t .
+$$
+
+La décomposition additive (`decompose`) écrit la série comme
+
+$$
+Z_t = T_t + S_t + R_t ,
+$$
+
+où $T_t$ est la tendance (moyenne mobile centrée d'ordre $s$), $S_t$ la saisonnalité (moyenne, pour chaque position dans la période, de $Z_t - T_t$) et $R_t$ le résidu.
+
+```{r diff-30}
+diff_conso_2 <- diff(diff_conso_1, lag = 30, differences = 1)
+diff_conso_2 <- ts(diff_conso_2, start = c(2012, 1), frequency = 365)
+plot(diff_conso_2, main = "Série différenciée (lag 365 puis lag 30)")
+plot(decompose(diff_conso_2))
+```
+
+## Vérification de la stationnarité
+
+```{r adf-diff}
+adf.test(diff_conso_2)
+```
+
+La série différenciée est stationnaire.
+
+# Identification (méthode de Box-Jenkins)
+
+La méthode de Box-Jenkins suit quatre étapes : (1) stationnariser, (2) identifier $p$ et $q$ à partir de l'ACF et de la PACF, (3) estimer, (4) vérifier les résidus.
+
+Le modèle **ARMA(p, q)** s'écrit
+
+$$
+\phi(B) Z_t = \theta(B) \varepsilon_t, \qquad
+\phi(B) = 1 - \phi_1 B - \dots - \phi_p B^p, \quad
+\theta(B) = 1 + \theta_1 B + \dots + \theta_q B^q,
+$$
+
+avec $\varepsilon_t$ un bruit blanc de variance $\sigma^2$. Le processus est stationnaire si les racines de $\phi(z)=0$ sont hors du cercle unité, et inversible si celles de $\theta(z) = 0$ le sont aussi.
+
+Règles d'identification :
+
+| Processus | ACF | PACF |
+|---|---|---|
+| AR(p) | décroissance exponentielle ou sinusoïdale amortie | nulle après le retard $p$ |
+| MA(q) | nulle après le retard $q$ | décroissance exponentielle ou sinusoïdale amortie |
+| ARMA(p, q) | décroissance après le retard $q$ | décroissance après le retard $p$ |
+
+Ainsi, **le dernier retard significatif de l'ACF donne une borne pour $q$, celui de la PACF une borne pour $p$.**
+
+```{r acf-diff}
+acf(diff_conso_2)
+```
+
+Les valeurs de q varient entre 1 et 20.
+
+```{r pacf-diff}
+pacf(diff_conso_2)
+```
+
+Les valeurs de p varient entre 2 et 12.
+
+# Modèles ARIMA non saisonniers
+
+## Recherche sur grille
+
+Le modèle **ARIMA(p, d, q)** applique un ARMA(p, q) à la série différenciée $d$ fois :
+
+$$
+\phi(B)\,(1 - B)^d X_t = c + \theta(B)\, \varepsilon_t .
+ 
+$$
+
+Les paramètres sont estimés par maximum de vraisemblance gaussienne (initialisé par moindres carrés conditionnels, `CSS-ML`). Pour comparer les modèles, on utilise des critères d'information qui pénalisent le nombre de paramètres $k = p + q + 1 + \mathbf{1}_{c \neq 0}$ :
+
+$$
+\mathrm{AIC} = -2 \log L + 2k, \qquad
+\mathrm{AICc} = \mathrm{AIC} + \frac{2k(k+1)}{n - k - 1}, \qquad
+\mathrm{BIC} = -2 \log L + k \log n .
+$$
+
+On retient le modèle de critère minimal. **Attention** : la vraisemblance porte sur la série différenciée, donc on ne peut comparer les AIC qu'à $d$ fixé. Pour comparer des valeurs de $d$ différentes, on utilise l'erreur de prévision sur un échantillon test :
+
+$$
+\mathrm{RMSE} = \sqrt{\frac{1}{h}\sum_{t=n-h+1}^{n} (X_t - \hat{X}_t)^2}, \qquad
+\mathrm{MAE} = \frac{1}{h}\sum_{t=n-h+1}^{n} |X_t - \hat{X}_t| .
+$$
+
+Découpage apprentissage / test : les 30 derniers jours servent de test.
+
+```{r grille-arima, cache = TRUE}
+n_test  <- 30
+train30 <- subset(base7, end = n - n_test)
+test30  <- subset(base7, start = n - n_test + 1)
+
+grille <- expand.grid(p = 0:6, d = 0:2, q = 0:3)
+
+ajuster <- function(p, d, q) {
+  tryCatch({
+    fit  <- Arima(train30, order = c(p, d, q),
+                  include.constant = (d < 2),
+                  method = "CSS-ML")
+    prev <- forecast(fit, h = n_test)
+    acc  <- accuracy(prev, test30)
+    data.frame(p = p, d = d, q = q,
+               AIC = fit$aic, AICc = fit$aicc, BIC = fit$bic,
+               RMSE_test = acc["Test set", "RMSE"],
+               MAE_test  = acc["Test set", "MAE"])
+  }, error = function(e) NULL)   # modèles qui ne convergent pas : ignorés
+}
+
+resultats <- do.call(rbind, Map(ajuster, grille$p, grille$d, grille$q))
+```
+
+```{r grille-resultats}
+# Meilleurs modèles par AICc, à d fixé (comparaison valide)
+for (dd in 0:2) {
+  cat("\n=== d =", dd, "===\n")
+  res_d <- resultats[resultats$d == dd, ]
+  print(head(res_d[order(res_d$AICc), ], 5))
+}
+
+# Toutes valeurs de d confondues : classement sur l'erreur de prévision
+head(resultats[order(resultats$RMSE_test), ], 10)
+```
+
+## auto.arima sur la série différenciée
+
+`auto.arima` (algorithme de Hyndman-Khandakar) choisit $d$ par tests KPSS successifs, puis parcourt les modèles voisins $(p \pm 1, q \pm 1)$ du meilleur modèle courant jusqu'à ce que l'AICc ne baisse plus.
+
+```{r auto-arima}
+auto.arima(diff_conso_2)
+```
+
+## Diagnostic d'un AR(5)
+
+$$
+Z_t = \phi_1 Z_{t-1} + \dots + \phi_5 Z_{t-5} + \varepsilon_t .
+$$
+
+Un modèle est bien spécifié si ses résidus $\hat{\varepsilon}_t$ forment un bruit blanc. Le **test de Ljung-Box** vérifie que les $m$ premières autocorrélations des résidus sont nulles ensemble :
+
+$$
+Q = n(n+2) \sum_{h=1}^{m} \frac{\hat{\rho}_{\hat{\varepsilon}}(h)^2}{n - h}
+\ \underset{H_0}{\sim}\ \chi^2(m - k),
+$$
+
+où $k$ est le nombre de paramètres ARMA estimés. $H_0$ : les résidus sont un bruit blanc. Une p-valeur inférieure à 5 % signifie qu'il reste de la structure à modéliser.
+
+```{r ar5}
+arima500 <- Arima(diff_conso_2, order = c(5, 0, 0), include.mean = FALSE)
+
+checkresiduals(arima500)                    # graphique + ACF + test de Ljung-Box
+acf(residuals(arima500), lag.max = 35)      # pour bien voir les lags 7, 14, 21, 28
+```
+
+# Modèles SARIMA (s = 7)
+
+Les pics de l'ACF des résidus aux retards 7, 14, 21, 28 montrent un cycle hebdomadaire. Le modèle **SARIMA(p, d, q)(P, D, Q)$_s$** ajoute des polynômes en $B^s$ :
+
+$$
+\phi(B)\, \Phi(B^s)\, (1 - B)^d (1 - B^s)^D X_t = \theta(B)\, \Theta(B^s)\, \varepsilon_t ,
+$$
+
+avec
+
+$$
+\Phi(B^s) = 1 - \Phi_1 B^s - \dots - \Phi_P B^{Ps}, \qquad
+\Theta(B^s) = 1 + \Theta_1 B^s + \dots + \Theta_Q B^{Qs}.
+$$
+
+La partie saisonnière se lit comme la partie non saisonnière, mais aux retards multiples de $s$ : des pics de la PACF aux retards $7, 14, \dots$ suggèrent $P$, ceux de l'ACF suggèrent $Q$.
+
+## Ordre de différenciation
+
+- `nsdiffs` estime $D$ à partir de la force de la saisonnalité, $F_S = \max\left(0,\ 1 - \dfrac{\operatorname{Var}(R_t)}{\operatorname{Var}(S_t + R_t)}\right)$ : on différencie si $F_S > 0{,}64$.
+- `ndiffs` estime $d$ par le test **KPSS**, qui teste $H_0$ : série stationnaire (l'inverse de l'ADF). On différencie tant que $H_0$ est rejetée.
+
+```{r sarima-diff}
+nsdiffs(base7)                 # devrait renvoyer 1
+ndiffs(diff(base7, lag = 7))   # 0 ou 1 : différence simple en plus ?
+```
+
+## Premier SARIMA(1,1,1)(0,1,1)
+
+$$
+(1 - \phi_1 B)(1 - B)(1 - B^7) X_t = (1 + \theta_1 B)(1 + \Theta_1 B^7)\, \varepsilon_t .
+$$
+
+```{r sarima-111}
+sarima <- Arima(base7, order = c(1, 1, 1), seasonal = c(0, 1, 1))
+checkresiduals(sarima)
+acf(residuals(sarima), lag.max = 35)
+```
+
+## Comparaison de plusieurs SARIMA
+
+Tous ces modèles ont le même ordre de différenciation ($d = 0$, $D = 1$), donc leurs AICc sont comparables. On retient un modèle d'AICc faible **et** dont les résidus passent le test de Ljung-Box (p-valeur > 0,05, avec $m = 21$ et $k$ = nombre de coefficients).
+
+```{r sarima-comparaison}
+modeles <- list(
+  s_101_011 = Arima(base7, order = c(1, 0, 1), seasonal = c(0, 1, 1)),
+  s_101_111 = Arima(base7, order = c(1, 0, 1), seasonal = c(1, 1, 1)),
+  s_201_111 = Arima(base7, order = c(2, 0, 1), seasonal = c(1, 1, 1)),
+  s_102_111 = Arima(base7, order = c(1, 0, 2), seasonal = c(1, 1, 1)),
+  s_202_111 = Arima(base7, order = c(2, 0, 2), seasonal = c(1, 1, 1))
+)
+
+data.frame(AICc = sapply(modeles, function(m) m$aicc),
+           LB_p = sapply(modeles, function(m)
+             Box.test(residuals(m), lag = 21, type = "Ljung-Box",
+                      fitdf = length(coef(m)))$p.value))
+```
+
+## Modèle retenu : SARIMA(1,0,1)(1,1,1)₇
+
+$$
+(1 - \phi_1 B)(1 - \Phi_1 B^7)(1 - B^7) X_t = (1 + \theta_1 B)(1 + \Theta_1 B^7)\, \varepsilon_t .
+$$
+
+Un coefficient est significatif au seuil de 5 % si $|\hat{\beta} / \widehat{\mathrm{se}}(\hat{\beta})| > 1{,}96$ (approximation normale de l'estimateur du maximum de vraisemblance).
+
+```{r sarima-retenu}
+s_101_111 <- modeles$s_101_111
+
+summary(s_101_111)                          # coefficients significatifs ? (|coef/s.e.| > 2)
+checkresiduals(s_101_111)
+acf(residuals(s_101_111), lag.max = 400)    # un motif vers le lag 365 ? → effet annuel
+```
+
+# SARIMAX : cycle annuel et effets calendaires
+
+Un SARIMA avec $s = 365$ serait trop lourd à estimer. On modélise donc le cycle annuel par des variables explicatives, et on garde la dynamique hebdomadaire dans les erreurs. C'est une **régression à erreurs SARIMA** (SARIMAX) :
+
+$$
+X_t = \beta_0 + \sum_{j} \beta_j \, x_{j,t} + u_t, \qquad
+\phi(B)\, \Phi(B^7)\, (1 - B^7)\, u_t = \theta(B)\, \Theta(B^7)\, \varepsilon_t .
+$$
+
+Les $\beta_j$ s'interprètent directement : c'est l'effet moyen, en MW, de la variable $x_j$.
+
+## Termes de Fourier pour le cycle annuel
+
+Toute fonction périodique de période $T$ (ici $T = 365{,}25$ jours) s'approche par une somme de Fourier tronquée à l'ordre $K$ :
+
+$$
+s(t) = \sum_{k=1}^{K} \left[ a_k \sin\!\left(\frac{2\pi k t}{T}\right) + b_k \cos\!\left(\frac{2\pi k t}{T}\right) \right].
+$$
+
+On ajoute donc $2K$ régresseurs. Plus $K$ est grand, plus la forme du cycle annuel peut être irrégulière ; on choisit $K$ par AICc (la différenciation étant la même pour tous les $K$, la comparaison est valide).
+
+```{r fourier-k3}
+four   <- fourier(ts(base7, frequency = 365.25), K = 3)
+s_four <- Arima(base7, order = c(1, 0, 1), seasonal = c(1, 1, 1), xreg = four)
+c(sans = s_101_111$aicc, avec = s_four$aicc)
+```
+
+```{r fourier-choix-k}
+for (K in 1:8) {
+  f <- fourier(ts(base7, frequency = 365.25), K = K)
+  m <- Arima(base7, order = c(1, 0, 1), seasonal = c(1, 1, 1), xreg = f)
+  cat("K =", K, " AICc =", round(m$aicc, 1), "\n")
+}
+```
+
+```{r fourier-residus}
+checkresiduals(s_four)
+acf(residuals(s_four), lag.max = 400)   # le pic à 52 semaines doit avoir disparu
+```
+
+## Ajout des jours fériés et de la période de Noël
+
+On ajoute deux indicatrices :
+
+$$
+X_t = \beta_0 + s(t) + \beta_{\text{férié}}\, \mathbf{1}_{\{t \text{ férié}\}} + \beta_{\text{noël}}\, \mathbf{1}_{\{t \in [24/12,\ 01/01]\}} + u_t .
+$$
+
+On attend $\beta_{\text{férié}} < 0$ et $\beta_{\text{noël}} < 0$ : l'activité économique baisse ces jours-là.
+
+```{r feries-choix-k}
+for (K in 1:8) {
+  X <- cbind(fourier(ts(base7, frequency = 365.25), K = K), ferie = ferie, noel = noel)
+  m <- Arima(base7, order = c(1, 0, 1), seasonal = c(1, 1, 1), xreg = X)
+  cat("K =", K, " AICc =", round(m$aicc, 1), "\n")
+}
+```
+
+## Ajout du mois d'août
+
+$$
+X_t = \beta_0 + s(t) + \beta_{\text{férié}}\, \mathbf{1}_{\text{férié}} + \beta_{\text{noël}}\, \mathbf{1}_{\text{noël}} + \beta_{\text{août}}\, \mathbf{1}_{\{t \in \text{août}\}} + u_t .
+$$
+
+Les congés d'été font baisser la consommation industrielle et tertiaire ; on attend $\beta_{\text{août}} < 0$.
+
+```{r aout}
+X3_aout <- cbind(fourier(ts(base7, frequency = 365.25), K = 3),
+                 ferie = ferie, noel = noel, aout = aout)
+m3_aout <- Arima(base7, order = c(1, 0, 1), seasonal = c(1, 1, 1), xreg = X3_aout)
+m3_aout$aicc
+```
+
+```{r aout-diagnostic}
+summary(m3_aout)                         # coefficients ferie / noel / aout : signe et significativité
+checkresiduals(m3_aout)
+acf(residuals(m3_aout), lag.max = 400)   # le pic à 52 semaines doit avoir nettement baissé
+```
+
+# Évaluation hors échantillon
+
+Les 60 derniers jours servent de test. Le modèle est estimé sur $\{X_1, \dots, X_{n-h}\}$ puis on prévoit $\hat{X}_{n-h+j \mid n-h}$ pour $j = 1, \dots, h$. On mesure l'erreur relative moyenne :
+
+$$
+\mathrm{MAPE} = \frac{100}{h} \sum_{t=n-h+1}^{n} \left| \frac{X_t - \hat{X}_t}{X_t} \right| \ (\%).
+$$
+
+Contrairement à l'AICc, ce critère compare directement la qualité de prévision, sans hypothèse sur le modèle.
+
+```{r split-60}
+h <- 60
+train <- subset(base7, end = n - h)
+test  <- subset(base7, start = n - h + 1)
+
+four_all <- fourier(ts(base7, frequency = 365.25), K = 8)
+```
+
+## Choix de K sur l'erreur de prévision
+
+```{r eval-k}
+eval_K <- function(K) {
+  X <- cbind(four_all[, 1:(2 * K)], ferie = ferie, noel = noel)
+  m <- Arima(train, order = c(1, 0, 1), seasonal = c(1, 1, 1),
+             xreg = X[1:(n - h), ])
+  p <- forecast(m, xreg = X[(n - h + 1):n, ])
+  accuracy(p, test)["Test set", c("RMSE", "MAE", "MAPE")]
+}
+
+rbind(K3 = eval_K(3), K8 = eval_K(8))
+```
+
+## Prévisions à un pas
+
+On garde les coefficients estimés sur l'apprentissage mais, chaque jour, on utilise les vraies valeurs observées jusqu'à la veille :
+
+$$
+\hat{X}_{t \mid t-1} = \mathbb{E}[X_t \mid X_{t-1}, X_{t-2}, \dots], \qquad t = n-h+1, \dots, n .
+$$
+
+Ce scénario correspond à l'usage opérationnel (prévoir J+1 chaque jour). L'erreur est donc plus faible qu'à horizon 1 à 60 jours, où l'incertitude s'accumule.
+
+```{r prevision-1pas}
+X3 <- cbind(four_all[, 1:6], ferie = ferie, noel = noel)
+m3 <- Arima(train, order = c(1, 0, 1), seasonal = c(1, 1, 1), xreg = X3[1:(n - h), ])
+
+# Réapplique le modèle (sans réestimer) sur toute la série → prévisions à 1 pas
+m3_full  <- Arima(base7, model = m3, xreg = X3)
+err_1pas <- tail(base7 - fitted(m3_full), h)
+c(MAPE_1pas = mean(abs(err_1pas / tail(base7, h))) * 100)
+```
+
+# Autre modèle : Prophet
+
+Prophet est un modèle additif de régression sur le temps (Taylor et Letham, 2018) :
+
+$$
+X_t = g(t) + s(t) + h(t) + \varepsilon_t ,
+$$
+
+où :
+
+- $g(t)$ est une tendance linéaire par morceaux, $g(t) = (k + \mathbf{a}(t)^\top \boldsymbol{\delta})\, t + (m + \mathbf{a}(t)^\top \boldsymbol{\gamma})$, dont les ruptures de pente $\delta_j$ ont un a priori de Laplace (peu de ruptures) ;
+- $s(t)$ est la somme de deux séries de Fourier, hebdomadaire ($T = 7$) et annuelle ($T = 365{,}25$) ;
+- $h(t) = \sum_i \kappa_i \, \mathbf{1}_{\{t \in D_i\}}$ est l'effet des jours fériés français ;
+- $\varepsilon_t$ est supposé i.i.d. : **contrairement au SARIMAX, Prophet n'a pas de mémoire** (pas de terme ARMA), il ne profite pas de la valeur de la veille.
+
+```{r prophet}
+df_train <- data.frame(ds = dates[1:(n - h)], y = as.numeric(train))
+
+mp <- prophet(weekly.seasonality = TRUE, yearly.seasonality = TRUE,
+              daily.seasonality = FALSE, fit = FALSE)
+mp <- add_country_holidays(mp, country_name = "FR")
+mp <- fit.prophet(mp, df_train)
+
+fc <- predict(mp, make_future_dataframe(mp, periods = h))
+
+prophet_plot_components(mp, fc)          # LA figure à montrer au jury
+prev_prophet <- tail(fc$yhat, h)
+mean(abs((as.numeric(test) - prev_prophet) / as.numeric(test))) * 100   # MAPE à comparer aux 4,74 %
+```
+
+# Modèles de learning : XGBoost
+
+On transforme la prévision en problème de régression supervisée $X_t = f(\mathbf{x}_t) + \varepsilon_t$, où $\mathbf{x}_t$ contient des retards ($X_{t-1}, X_{t-7}, X_{t-14}, X_{t-365}$) et des variables calendaires.
+
+**Gradient boosting** : $f$ est une somme d'arbres de régression construits l'un après l'autre,
+
+$$
+\hat{X}_t^{(M)} = \sum_{m=1}^{M} \eta\, f_m(\mathbf{x}_t), \qquad f_m \in \{\text{arbres}\},
+$$
+
+où chaque nouvel arbre corrige les erreurs des précédents. XGBoost choisit $f_m$ en minimisant une perte régularisée, approchée au second ordre :
+
+$$
+\mathcal{L}^{(m)} = \sum_{t} \ell\!\left(X_t,\ \hat{X}_t^{(m-1)} + f_m(\mathbf{x}_t)\right) + \Omega(f_m),
+\qquad \Omega(f) = \gamma T + \tfrac{1}{2}\lambda \sum_{j=1}^{T} w_j^2 ,
+$$
+
+avec $\ell(y, \hat{y}) = (y - \hat{y})^2$ (`reg:squarederror`), $T$ le nombre de feuilles et $w_j$ leurs valeurs. Le pas $\eta$ (`eta = 0.05`), la profondeur maximale (`max_depth = 6`) et le sous-échantillonnage des lignes et des colonnes (`subsample`, `colsample_bytree`) limitent le surapprentissage.
+
+**Prévision récursive** : sur le test, les vraies valeurs ne sont pas connues, donc les retards sont remplacés par les prévisions précédentes,
+
+$$
+\hat{X}_{t} = \hat{f}\big(\hat{X}_{t-1}, \hat{X}_{t-7}, \hat{X}_{t-14}, X_{t-365}, \text{calendrier}_t\big).
+$$
+
+**Importance (gain)** : la part de la réduction totale de la perte apportée par les découpages sur chaque variable,
+
+$$
+\mathrm{Gain}(x_j) = \frac{\sum_{\text{découpages sur } x_j} \Delta \mathcal{L}}{\sum_{\text{tous les découpages}} \Delta \mathcal{L}}.
+$$
+
+```{r}
+library(xgboost)
+
+lagv <- function(x, k) c(rep(NA, k), head(x, -k))
+y <- as.numeric(base7)
+
+df <- data.frame(
+  y       = y,
+  lag1    = lagv(y, 1),  lag7 = lagv(y, 7), lag14 = lagv(y, 14), lag365 = lagv(y, 365),
+  jour_sem = as.integer(format(dates, "%u")),
+  jour_an  = as.integer(format(dates, "%j")),
+  mois     = as.integer(format(dates, "%m")),
+  ferie = ferie, noel = noel
+)
+vars <- setdiff(names(df), "y")
+
+idx_train <- 366:(n - h)          # on saute la 1re année (lag365 manquant)
+idx_test  <- (n - h + 1):n
+
+dtrain <- xgb.DMatrix(as.matrix(df[idx_train, vars]), label = df$y[idx_train])
+m_xgb <- xgb.train(
+  params = list(objective = "reg:squarederror", eta = 0.05, max_depth = 6,
+                subsample = 0.8, colsample_bytree = 0.8),
+  data = dtrain, nrounds = 600, verbose = 0
+)
+
+# Prévision récursive sur 60 jours : le modèle ne voit pas les vraies valeurs du test
+y_work <- y
+y_work[idx_test] <- NA
+for (i in idx_test) {
+  x_i <- df[i, vars]
+  x_i$lag1  <- y_work[i - 1]
+  x_i$lag7  <- y_work[i - 7]
+  x_i$lag14 <- y_work[i - 14]
+  y_work[i] <- predict(m_xgb, as.matrix(x_i))
+}
+prev_xgb <- y_work[idx_test]
+
+reel <- y[idx_test]
+mean(abs((reel - prev_xgb) / reel)) * 100     # MAPE à comparer : SARIMAX 4,74 %, Prophet 5,81 %
+
+xgb.plot.importance(xgb.importance(vars, model = m_xgb))
+```
+lag1 ≈ 74 % : la consommation d'hier est de loin le meilleur indicateur. Elle contient déjà « l'état » du moment (saison, météo récente, niveau).
+lag7 ≈ 17 % : le même jour la semaine précédente, c'est le cycle hebdomadaire.
+jour_sem ≈ 4 % : il affine la distinction semaine / week-end.
+
+en termes de performance globale sur les données, nous obtenons :
+
+**Tableau comparatif (MAPE sur les 60 jours de test)**
+
+| Modèle | MAPE | Logique |
+|---|---|---|
+| SARIMAX | 4,74 % | statistique, linéaire, avec mémoire |
+| XGBoost | 5,06 % | apprentissage automatique, non linéaire, avec mémoire |
+| Prophet | 5,81 % | décomposition, sans mémoire |
+
+# Modèle final : SARIMAX(1,0,1)(1,1,1)₇ avec Fourier (K = 3), fériés et Noël
+
+Les régresseurs sont reconstruits par une fonction, à partir d'une origine du temps $t_0$ fixe, pour pouvoir les calculer aussi sur des dates futures :
+
+$$
+x_t = \left( \sin\frac{2\pi k t}{365{,}25},\ \cos\frac{2\pi k t}{365{,}25} \right)_{k = 1, 2, 3},\ \mathbf{1}_{\text{férié}},\ \mathbf{1}_{\text{noël}}, \qquad t = \text{date} - t_0 + 1 .
+$$
+
+```{r}
+library(forecast); library(timeDate); library(ggplot2)
+
+date0 <- min(dates)   # origine fixe du temps : à garder identique pour toujours
+fixes <- c("01-01", "05-01", "05-08", "07-14", "08-15", "11-01", "11-11", "12-25")
+
+construire_xreg <- function(d, K = 3) {
+  t  <- as.numeric(d - date0) + 1
+  an <- as.numeric(unique(format(d, "%Y")))
+  feries <- c(as.Date(unlist(lapply(an, function(a) paste0(a, "-", fixes)))),
+              as.Date(c(EasterMonday(an), Ascension(an), PentecostMonday(an))))
+  X <- NULL
+  for (k in 1:K) X <- cbind(X, sin(2 * pi * k * t / 365.25), cos(2 * pi * k * t / 365.25))
+  colnames(X) <- paste0(rep(c("S", "C"), K), rep(1:K, each = 2))
+  md <- format(d, "%m-%d")
+  cbind(X, ferie = as.integer(d %in% feries),
+           noel  = as.integer(md >= "12-24" | md <= "01-01"))
+}
+
+X_all <- construire_xreg(dates)
+```
+
+## Prévision, visualisation et évaluation
+
+**Intervalles de prévision** : sous l'hypothèse d'erreurs gaussiennes, l'intervalle de niveau $1 - \alpha$ à l'horizon $j$ est
+
+$$
+\hat{X}_{n+j \mid n} \pm z_{1-\alpha/2}\, \hat{\sigma}_j, \qquad
+\hat{\sigma}_j^2 = \hat{\sigma}^2 \sum_{i=0}^{j-1} \psi_i^2 ,
+$$
+
+où les $\psi_i$ sont les coefficients de la forme MA($\infty$) du modèle, $X_t = \sum_{i \ge 0} \psi_i \varepsilon_{t-i}$ ($\psi_0 = 1$). L'intervalle s'élargit donc avec l'horizon. On a $z_{0,9} = 1{,}28$ (80 %) et $z_{0,975} = 1{,}96$ (95 %).
+
+**Couverture empirique** : la proportion de jours du test où la valeur réelle tombe dans l'intervalle,
+
+$$
+\widehat{\mathrm{cov}}_{1-\alpha} = \frac{1}{h}\sum_{t=n-h+1}^{n} \mathbf{1}_{\{L_t \le X_t \le U_t\}} .
+$$
+
+Si le modèle est bien calibré, elle doit être proche de $1 - \alpha$.
+
+```{r}
+fit_tr <- Arima(train, order = c(1, 0, 1), seasonal = c(1, 1, 1), xreg = X_all[1:(n - h), ])
+p_te   <- forecast(fit_tr, xreg = X_all[(n - h + 1):n, ], level = c(80, 95))
+
+eval_df <- data.frame(date = dates[(n - h + 1):n], reel = as.numeric(test),
+                      prev = as.numeric(p_te$mean),
+                      lo80 = p_te$lower[, 1], hi80 = p_te$upper[, 1],
+                      lo95 = p_te$lower[, 2], hi95 = p_te$upper[, 2])
+hist_df <- data.frame(date = dates[(n - h - 119):(n - h)], reel = y[(n - h - 119):(n - h)])
+
+ggplot() +
+  geom_ribbon(data = eval_df, aes(date, ymin = lo95, ymax = hi95), fill = "steelblue", alpha = 0.2) +
+  geom_ribbon(data = eval_df, aes(date, ymin = lo80, ymax = hi80), fill = "steelblue", alpha = 0.3) +
+  geom_line(data = hist_df, aes(date, reel), colour = "grey40") +
+  geom_line(data = eval_df, aes(date, reel, colour = "Réel")) +
+  geom_line(data = eval_df, aes(date, prev, colour = "Prévision SARIMAX")) +
+  scale_colour_manual(values = c("Réel" = "black", "Prévision SARIMAX" = "steelblue")) +
+  labs(title = "Prévision vs consommation réelle (60 jours de test)",
+       x = NULL, y = "Consommation", colour = NULL) + theme_minimal()
+
+accuracy(p_te, test)
+
+# Les intervalles sont-ils fiables ? (on attend environ 80 % et 95 %)
+c(couverture80 = mean(eval_df$reel >= eval_df$lo80 & eval_df$reel <= eval_df$hi80),
+  couverture95 = mean(eval_df$reel >= eval_df$lo95 & eval_df$reel <= eval_df$hi95))
+```
+
+```{r}
+final     <- Arima(base7, order = c(1, 0, 1), seasonal = c(1, 1, 1), xreg = X_all)
+dates_fut <- max(dates) + 1:h
+p_fut     <- forecast(final, xreg = construire_xreg(dates_fut), level = c(80, 95))
+
+fut_df <- data.frame(date = dates_fut, prev = as.numeric(p_fut$mean),
+                     lo95 = p_fut$lower[, 2], hi95 = p_fut$upper[, 2])
+
+print(fut_df)
+ggplot() +
+  geom_line(data = data.frame(date = tail(dates, 180), reel = tail(y, 180)), aes(date, reel)) +
+  geom_ribbon(data = fut_df, aes(date, ymin = lo95, ymax = hi95), fill = "steelblue", alpha = 0.25) +
+  geom_line(data = fut_df, aes(date, prev), colour = "steelblue", linewidth = 0.8) +
+  labs(title = "Prévision de consommation à 60 jours", x = NULL, y = "Consommation") + theme_minimal()
+```
+
+## Aide à la décision : combien produire chaque jour ?
+
+C'est un problème de **vendeur de journaux** (*newsvendor*). On produit $q$ alors que la demande $X$ est aléatoire. Chaque MW produit en trop coûte $c_o$ (surproduction), chaque MW manquant coûte $c_u$ (sous-production : achat en urgence, délestage). Le coût espéré est
+
+$$
+C(q) = c_o\, \mathbb{E}\big[(q - X)^+\big] + c_u\, \mathbb{E}\big[(X - q)^+\big].
+$$
+
+En dérivant, $C'(q) = c_o\, F(q) - c_u\, (1 - F(q))$, qui s'annule pour
+
+$$
+F(q^*) = \frac{c_u}{c_u + c_o} \quad\Longrightarrow\quad q^* = F^{-1}\!\left(\frac{c_u}{c_u + c_o}\right).
+$$
+
+La production optimale est donc un **quantile** de la loi prédictive, et non sa moyenne. Avec la loi gaussienne de prévision $X_{n+j} \sim \mathcal{N}(\hat{X}_{n+j},\ \hat{\sigma}_j^2)$ :
+
+$$
+q^*_j = \hat{X}_{n+j} + \Phi^{-1}\!\left(\frac{c_u}{c_u + c_o}\right) \hat{\sigma}_j ,
+\qquad \hat{\sigma}_j = \frac{U^{95\%}_j - \hat{X}_{n+j}}{1{,}96}.
+$$
+
+Ici $c_u = 150 > c_o = 40$, donc $q^* = 150/190 \approx 0{,}79$ et $\Phi^{-1}(0{,}79) \approx 0{,}80$ : il vaut mieux produire un peu plus que la prévision moyenne.
+
+```{r}
+c_o <- 40    
+c_u <- 150  
+q_star <- c_u / (c_u + c_o)                
+
+sigma_h <- (p_te$upper[, 2] - p_te$mean) / 1.96   
+eval_df$production <- as.numeric(p_te$mean + qnorm(q_star) * sigma_h)
+
+cout <- function(prod, reel) sum(c_o * pmax(prod - reel, 0) + c_u * pmax(reel - prod, 0))
+c(cout_prevision_brute = cout(eval_df$prev, eval_df$reel),
+  cout_strategie_opt   = cout(eval_df$production, eval_df$reel))
+
+sigma_fut <- (p_fut$upper[, 2] - p_fut$mean) / 1.96
+fut_df$production <- as.numeric(p_fut$mean + qnorm(q_star) * sigma_fut)
+fut_df$capacite_securite <- fut_df$hi95                 
+
+head(fut_df[order(-fut_df$prev), ], 5)                  
+head(fut_df[order(fut_df$prev), ], 5)                   
+```
+
