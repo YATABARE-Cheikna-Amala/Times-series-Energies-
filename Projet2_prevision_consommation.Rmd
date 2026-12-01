@@ -1,0 +1,1177 @@
+---
+title: "Projet 2 — Prévision de la consommation journalière d'électricité en France"
+subtitle: "Advanced time series — ENSAI 3A (2026-2027)"
+author: "KPAKOU M'Mounéné"
+date: "`r format(Sys.Date(), '%d/%m/%Y')`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    toc_depth: 3
+    number_sections: true
+    code_folding: show
+    df_print: kable
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE,
+                      fig.width = 9, fig.height = 4.2, fig.align = "center",
+                      cache = TRUE, dpi = 110)
+# Nombres insérés dans le texte : virgule décimale à la française
+knitr::knit_hooks$set(inline = function(x) if (is.numeric(x)) format(x, decimal.mark = ",", big.mark = " ") else x)
+```
+
+> **Objectif du projet 2.** Analyser l'historique de consommation d'énergie et construire un modèle de prévision de la demande, utile pour optimiser la production et la distribution. Le document suit les dix étapes de l'énoncé : (1) prétraitement, (2) analyse exploratoire, (3) création de variables, (4) choix des modèles, (5) découpage apprentissage / test, (6) entraînement et validation, (7) métriques, (8) prévision, (9) aide à la décision, (10) suivi continu.
+
+```{r packages, cache=FALSE}
+# install.packages(c("readr","dplyr","tidyr","lubridate","ggplot2","patchwork",
+#                    "scales","forecast","tseries","gbm","knitr"))
+library(readr); library(dplyr); library(tidyr); library(lubridate)
+library(ggplot2); library(patchwork); library(scales)
+library(forecast); library(tseries); library(gbm); library(knitr)
+
+# Palette fixe (une couleur = un modèle, dans tout le document)
+pal <- c("Observé" = "#191919", "RTE J-1" = "#666666",
+         "Naïf saisonnier" = "#ee7fac", "SARIMA" = "#f2a600", "MSTL-ETS" = "#6a4ce2",
+         "ARIMAX" = "#257de0", "ARIMAX I(1)" = "#008a17", "SARIMA + Fourier" = "#ec4647",
+         "GBM" = "#f47230", "Combinaison" = "#00b894")
+theme_set(theme_minimal(base_size = 11) +
+          theme(panel.grid.minor = element_blank(),
+                plot.title = element_text(face = "bold"),
+                axis.title = element_text(colour = "#666666"),
+                legend.position = "top"))
+gw <- function(x) x / 1000   # MW -> GW pour les graphiques
+```
+
+```{r tex_helpers, include=FALSE}
+# Outils pour écrire les équations estimées en LaTeX à partir des objets R
+num_tex <- function(x, d = 3) gsub("\\.", "{,}", formatC(x, format = "f", digits = d))
+poly_tex <- function(co, s = 1, ar = TRUE) {
+  if (!length(co)) return("")
+  terms <- sapply(seq_along(co), function(i) {
+    v <- if (ar) -co[i] else co[i]; pw <- i * s
+    paste0(ifelse(v < 0, " - ", " + "), num_tex(abs(v)), "B", if (pw > 1) paste0("^{", pw, "}") else "") })
+  paste0("\\left(1", paste(terms, collapse = ""), "\\right)")
+}
+arma_parts <- function(fit) {
+  co <- coef(fit); g <- function(p) co[grepl(paste0("^", p, "[0-9]+$"), names(co))]
+  s <- fit$arma[5]; d <- fit$arma[6]; D <- fit$arma[7]
+  diffs <- paste0(if (d > 0) "\\Delta" else "", if (D > 0) paste0("\\Delta_{", s, "}") else "")
+  list(ar = poly_tex(g("ar")), ma = poly_tex(g("ma"), ar = FALSE),
+       sar = poly_tex(g("sar"), s), sma = poly_tex(g("sma"), s, ar = FALSE),
+       diffs = diffs, sigma = format(round(sqrt(fit$sigma2)), big.mark = "\\ "),
+       ordre = sprintf("(%d,%d,%d)(%d,%d,%d)_{%d}", fit$arma[1], d, fit$arma[2], fit$arma[3], D, fit$arma[4], s))
+}
+```
+
+# Données et prétraitement
+
+## Lecture
+
+```{r lecture}
+data <- read_delim("conso_journaliere.csv", delim = ";", show_col_types = FALSE)
+data$date <- as.Date(data$date, format = "%d/%m/%Y")
+str(data)
+```
+
+Les variables sont :
+
+| Variable | Description |
+|---|---|
+| `consommation` | puissance moyenne appelée sur la journée (MW) |
+| `energie_GWh` | énergie consommée sur la journée (GWh) |
+| `prevision_j1` | prévision RTE faite la veille (MW) — **référence à battre** |
+| `temp_moy`, `temp_min`, `temp_max` | températures moyennes France (°C) |
+| `n_heures` | nombre d'heures du jour (23 le jour du passage à l'heure d'été) |
+| `ferie` | jour férié |
+
+## Contrôles qualité
+
+```{r qualite}
+cat("Période :", format(min(data$date)), "->", format(max(data$date)), "\n")
+cat("Nombre de jours :", nrow(data), "| jours attendus :",
+    as.numeric(max(data$date) - min(data$date)) + 1, "\n")
+cat("Doublons de dates :", sum(duplicated(data$date)), "\n")
+colSums(is.na(data))
+data %>% filter(is.na(temp_moy)) %>% select(date, consommation, temp_moy)
+table(data$n_heures)
+# Cohérence énergie / puissance : energie = consommation x n_heures / 1000
+summary(data$energie_GWh - data$consommation * data$n_heures / 1000)
+```
+
+**Constats.**
+
+* La série est **complète** : 5 441 jours consécutifs, sans doublon ni valeur manquante sur la consommation.
+* Seules les **4 dernières températures** (20 au 23/11/2026) manquent. Elles seront remplacées par les **normales de saison** (moyenne par jour de l'année sur 2012-2025) uniquement pour prolonger la série jusqu'au 23/11 avant la prévision future. Elles sont exclues de l'évaluation.
+* `energie_GWh` = `consommation` × `n_heures` exactement. Elle chute donc mécaniquement de 4 % les jours à 23 h. **On modélise `consommation` (puissance moyenne en MW)**, qui n'a pas cet artefact.
+
+```{r normales}
+normales <- data %>% filter(year(date) <= 2025) %>%
+  mutate(doy = pmin(yday(date), 365)) %>% group_by(doy) %>%
+  summarise(across(c(temp_moy, temp_min, temp_max), mean)) %>%
+  # lissage circulaire (moyenne mobile 15 j) pour enlever le bruit de 14 années
+  mutate(across(c(temp_moy, temp_min, temp_max),
+                ~ as.numeric(stats::filter(c(tail(.x, 7), .x, head(.x, 7)), rep(1/15, 15)))[8:372]))
+
+data <- data %>% mutate(doy = pmin(yday(date), 365), temp_imputee = is.na(temp_moy)) %>%
+  left_join(normales, by = "doy", suffix = c("", "_n")) %>%
+  mutate(temp_moy = coalesce(temp_moy, temp_moy_n),
+         temp_min = coalesce(temp_min, temp_min_n),
+         temp_max = coalesce(temp_max, temp_max_n)) %>%
+  select(-ends_with("_n"))
+```
+
+## Notations
+
+Dans tout le document :
+
+* $C_t$ est la consommation (puissance moyenne, MW) du jour $t$. On modélise la **série brute**, sans transformation : $y_t = C_t$, en MW. Le choix du niveau plutôt que du logarithme est discuté à la section 5.1 (« Niveau ou log ? ») ;
+* $T_t$ est la température moyenne France du jour $t$ (°C), $\tau_t$ le nombre de jours écoulés depuis le 01/01/2012 et $x^+ = \max(x, 0)$ ;
+* $B$ est l'opérateur retard, $B^k y_t = y_{t-k}$, et $\Delta_s = 1 - B^s$ l'opérateur de différence au lag $s$ : $\Delta_s y_t = y_t - y_{t-s}$ (on note $\Delta = \Delta_1$) ;
+* $\varepsilon_t$ est un bruit blanc gaussien $\mathcal N(0, \sigma^2)$, et $\mathbb 1\{\cdot\}$ une indicatrice.
+
+# Analyse exploratoire
+
+## Vue d'ensemble : tendance et saisonnalité annuelle
+
+```{r serie, fig.height=4.5}
+data <- data %>% mutate(mm30 = as.numeric(stats::filter(consommation, rep(1/365, 365), sides = 2)))
+ggplot(data, aes(date)) +
+  geom_line(aes(y = gw(consommation)), colour = "#257de0", linewidth = 0.25, alpha = 0.8) +
+  geom_line(aes(y = gw(mm30)), colour = "#191919", linewidth = 0.8) +
+  annotate("rect", xmin = as.Date("2020-03-17"), xmax = as.Date("2020-05-10"),
+           ymin = -Inf, ymax = Inf, alpha = 0.12, fill = "#f47230") +
+  annotate("text", x = as.Date("2020-04-10"), y = 92, label = "1er confinement", size = 3, colour = "#666666") +
+  annotate("text", x = as.Date("2023-01-01"), y = 92, label = "Crise énergétique\n(sobriété)", size = 3, colour = "#666666") +
+  annotate("text", x = as.Date("2012-06-01"), y = 92, label = "Vague de froid\nfév. 2012", size = 3, colour = "#666666") +
+  labs(title = "Consommation journalière d'électricité en France, 2012-2026",
+       subtitle = "Puissance moyenne journalière (bleu) et moyenne mobile sur 365 jours (noir)",
+       x = NULL, y = "GW")
+```
+
+```{r annuel}
+annuel <- data %>% mutate(annee = year(date)) %>% group_by(annee) %>%
+  summarise(conso_moy_GW = round(mean(consommation) / 1000, 2),
+            energie_TWh = round(sum(energie_GWh) / 1000, 1),
+            temp_moy = round(mean(temp_moy), 1), jours = n())
+annuel
+```
+
+* **Saisonnalité annuelle très marquée** : on consomme 60 à 90 GW en hiver et 35 à 45 GW en été. C'est la signature du **chauffage électrique**, très répandu en France.
+* **Tendance baissière** : 55 à 56 GW en moyenne en 2012-2013, environ 50 GW depuis 2023. Deux ruptures se superposent : le **confinement de 2020** et la **crise énergétique de l'hiver 2022-2023** (prix élevés, plan de sobriété), qui abaisse durablement le niveau.
+* Les moyennes annuelles dépendent aussi du climat (2014 et 2020 sont des années douces, 2013 une année froide). Une tendance se lit donc **à température corrigée**, ce que fera le modèle de régression.
+
+## Saisonnalité mensuelle et hebdomadaire
+
+```{r saison, fig.height=4}
+p_mois <- data %>% mutate(mois = factor(month(date), labels = month.abb)) %>%
+  ggplot(aes(mois, gw(consommation))) +
+  geom_boxplot(fill = "#cce3fd", colour = "#1b64be", outlier.size = 0.4, width = 0.6) +
+  labs(title = "Par mois", x = NULL, y = "GW")
+jours <- c("Lun", "Mar", "Mer", "Jeu", "Ven", "Sam", "Dim")
+p_jour <- data %>% filter(!ferie) %>%
+  mutate(jour = factor(wday(date, week_start = 1), labels = jours)) %>%
+  group_by(annee = year(date), jour) %>% summarise(m = mean(consommation), .groups = "drop") %>%
+  group_by(annee) %>% mutate(rel = m / mean(m) - 1) %>% ungroup() %>%
+  ggplot(aes(jour, rel)) + geom_boxplot(fill = "#cce3fd", colour = "#1b64be", width = 0.6) +
+  scale_y_continuous(labels = percent) +
+  labs(title = "Par jour de la semaine", subtitle = "Écart à la moyenne de l'année", x = NULL, y = NULL)
+p_mois + p_jour
+```
+
+```{r effet_ferie}
+effet_ferie <- data %>% mutate(a = year(date), m = month(date), j = wday(date, week_start = 1)) %>%
+  group_by(a, m, j) %>% mutate(ref = mean(consommation[!ferie])) %>% ungroup() %>%
+  filter(ferie, j <= 5) %>% summarise(`Effet moyen d'un férié en semaine` = percent(mean(consommation / ref - 1), 0.1))
+effet_ferie
+```
+
+* **Cycle hebdomadaire** : la consommation est stable du mardi au vendredi. Le lundi est environ 3 % plus bas que les autres jours ouvrés (redémarrage de l'activité). Elle baisse d'environ **6 % le samedi et 10 % le dimanche**.
+* **Un jour férié en semaine fait baisser la consommation d'environ 12 %** : il se comporte presque comme un dimanche. Les « ponts » et la période de Noël ont un effet comparable, en plus faible.
+* L'amplitude estivale est faible. Le creux de **la mi-juillet à la mi-août** (congés) est visible : les minima historiques sont des dimanches d'août.
+
+## Thermosensibilité : la variable explicative principale
+
+```{r thermo, fig.height=4.5}
+ouvres <- data %>% filter(wday(date, week_start = 1) <= 5, !ferie, !month(date) %in% c(8, 12))
+seuils <- sapply(13:19, function(s) {
+  f <- lm(consommation ~ pmax(s - temp_moy, 0) + pmax(temp_moy - 22, 0) + factor(year(date)), data = ouvres)
+  summary(f)$sigma })
+seuil <- (13:19)[which.min(seuils)]
+fit_t <- lm(consommation ~ pmax(seuil - temp_moy, 0) + pmax(temp_moy - 22, 0) + factor(year(date)), data = ouvres)
+grad <- coef(fit_t)[2:3]
+cat("Seuil de chauffage retenu :", seuil, "°C\n")
+cat("Gradient d'hiver :", round(grad[1]), "MW par °C en dessous du seuil\n")
+cat("Gradient d'été   :", round(grad[2]), "MW par °C au-dessus de 22 °C\n")
+
+data %>% mutate(type = ifelse(wday(date, week_start = 1) >= 6 | ferie, "Week-end / férié", "Jour ouvré")) %>%
+  ggplot(aes(temp_moy, gw(consommation), colour = type)) +
+  geom_point(size = 0.6, alpha = 0.35) +
+  geom_vline(xintercept = c(seuil, 22), linetype = "dashed", colour = "#666666") +
+  scale_colour_manual(values = c("Jour ouvré" = "#257de0", "Week-end / férié" = "#f47230"), name = NULL) +
+  guides(colour = guide_legend(override.aes = list(size = 3, alpha = 1))) +
+  labs(title = "Consommation en fonction de la température moyenne",
+       subtitle = sprintf("Relation en « crosse de hockey » : seuil de chauffage ≈ %d °C, climatisation au-delà de 22 °C", seuil),
+       x = "Température moyenne France (°C)", y = "GW")
+```
+
+Le graphique et les gradients viennent d'une **régression linéaire par morceaux**, estimée sur les jours ouvrés (hors août et décembre) :
+
+$$
+C_t = \alpha_{a(t)} + \beta_h\,(s - T_t)^+ + \beta_c\,(T_t - 22)^+ + e_t ,
+$$
+
+où $\alpha_{a(t)}$ est une constante propre à l'année $a(t)$ (elle neutralise la tendance), $\beta_h$ le **gradient de chauffage** et $\beta_c$ le **gradient de climatisation**. Le seuil $s$ est choisi dans $\{13, \dots, 19\}$ pour minimiser l'écart-type résiduel. On obtient $\hat s =$ `r seuil` °C, $\hat\beta_h =$ `r round(grad[1])` MW/°C et $\hat\beta_c =$ `r round(grad[2])` MW/°C.
+
+C'est le résultat central de l'exploration. **En dessous d'environ `r seuil` °C, chaque degré en moins ajoute environ `r round(grad[1]/1000, 1)` GW** de consommation moyenne journalière (chauffage électrique). Au-dessus de 22 °C, la climatisation ajoute environ `r round(grad[2]/1000, 1)` GW par degré : l'effet existe mais il est 3 fois plus faible. Entre les deux, la consommation est presque insensible à la température. La relation est **non linéaire**. Il faut donc introduire la température sous forme de **degrés-jours de chauffage** $\max(s - T, 0)$ et de **degrés-jours de climatisation** $\max(T - 22, 0)$, et non comme une variable linéaire.
+
+Le parc de bâtiments a de l'**inertie thermique** : la consommation du jour dépend aussi des températures des jours précédents. On construit donc une **température lissée** exponentiellement :
+
+$$
+\tilde T_t = \alpha\,\tilde T_{t-1} + (1-\alpha)\,T_t
+\quad\Longleftrightarrow\quad
+\tilde T_t = (1-\alpha)\sum_{k \ge 0} \alpha^k\, T_{t-k} .
+$$
+
+C'est une moyenne des températures passées dont les poids décroissent géométriquement, avec une demi-vie de $\ln 0{,}5 / \ln \alpha$ jours. Le paramètre $\alpha$ est choisi sur l'année de validation (section 5.1).
+
+## Décomposition multi-saisonnière (MSTL)
+
+```{r mstl, fig.height=6}
+y_niv <- msts(data$consommation, seasonal.periods = c(7, 365.25), start = c(2012, 1))
+dec <- mstl(y_niv)
+autoplot(dec) + labs(title = "Décomposition MSTL de la consommation (MW)", x = NULL)
+```
+
+```{r mstl_part}
+v <- apply(dec[, -1], 2, var)
+round(100 * v / var(dec[, "Data"]), 1)   # part de variance (en %) de chaque composante
+```
+
+La décomposition MSTL (*Multiple Seasonal-Trend decomposition using Loess*) écrit la série comme une somme de composantes :
+
+$$
+y_t = m_t + s^{(7)}_t + s^{(365{,}25)}_t + r_t ,
+$$
+
+avec $m_t$ la tendance, $s^{(7)}_t$ et $s^{(365{,}25)}_t$ les saisonnalités hebdomadaire et annuelle (estimées tour à tour par lissage loess) et $r_t$ le reste. La part de variance de chaque composante $c$ vaut $\operatorname{Var}(c_t) / \operatorname{Var}(y_t)$.
+
+La décomposition confirme **deux saisonnalités emboîtées**, hebdomadaire (7 j) et annuelle (365,25 j), et une tendance lente avec le creux de 2020 et la marche de 2022-2023. La composante annuelle porte `r round(100*v[3]/var(dec[,"Data"]))` % de la variance, l'hebdomadaire `r round(100*v[2]/var(dec[,"Data"]))` %, le reste $r_t$ `r round(100*v[4]/var(dec[,"Data"]))` %. Ces parts ne somment pas exactement à 100 %, car les composantes ne sont pas parfaitement décorrélées.
+
+### Que contient le reste $r_t$ ?
+
+Sur le graphique MSTL, les plus grands pics du reste $r_t$ (dernier panneau) tombent en **février 2012** et **février 2018**, deux vagues de froid. Les creux les plus marqués tombent sur des **fériés** et en **avril 2020**. Cela suggère que $r_t$ contient surtout les **écarts de température à la normale** et des effets de calendrier, mais un graphique ne suffit pas à le prouver. On le vérifie en régressant $r_t$ sur l'anomalie de température lissée $\tilde A_t$, où $A_t = T_t - \bar T_{d(t)}$ est l'écart à la normale du jour de l'année et $\tilde A_t = 0{,}6\,\tilde A_{t-1} + 0{,}4\,A_t$ :
+
+$$
+\text{(linéaire)}\quad r_t = c + \lambda\, \tilde A_t + \eta_t ,
+\qquad
+\text{(en V)}\quad r_t = c + \lambda^{+} \big(\tilde A_t\big)^{+} + \lambda^{-} \big(-\tilde A_t\big)^{+} + \eta_t ,
+$$
+
+estimées séparément en hiver (novembre à mars) et d'avril à octobre. La forme en V autorise un effet différent pour un jour plus chaud que la normale ($\lambda^{+}$) et pour un jour plus froid ($\lambda^{-}$).
+
+```{r reste_temp, fig.height=4.3}
+anom <- data$temp_moy - left_join(data["doy"], normales, by = "doy")$temp_moy
+anom_l <- anom; for (i in 2:length(anom)) anom_l[i] <- 0.6 * anom_l[i - 1] + 0.4 * anom[i]
+rr <- data.frame(date = data$date, r = as.numeric(dec[, "Remainder"]), A = anom_l, ferie = data$ferie,
+                 saison = ifelse(month(data$date) %in% c(11, 12, 1, 2, 3), "Hiver (nov.-mars)", "Avril-octobre")) %>%
+  filter(!data$temp_imputee)
+rr <- rr %>% mutate(Ap = pmax(A, 0), Am = pmax(-A, 0))
+r2 <- function(fo, dd) summary(lm(fo, dd))$r.squared
+tab_reste <- rr %>% group_by(Saison = saison) %>%
+  summarise(Jours = n(), `Corrélation r / anomalie` = round(cor(r, A), 2),
+            `R² linéaire` = percent(r2(r ~ A, pick(everything())), 1),
+            `R² en V` = percent(r2(r ~ Ap + Am, pick(everything())), 1),
+            `R² en V + fériés` = percent(r2(r ~ Ap + Am + ferie, pick(everything())), 1),
+            `Pente λ (MW par °C)` = round(coef(lm(r ~ A))[2]))
+tab_reste
+r2_annee <- r2(r ~ (Ap + Am) * saison, rr)
+r2_annee_fer <- r2(r ~ (Ap + Am) * saison + ferie, rr)
+cor_s365 <- cor(as.numeric(dec[, "Seasonal365.25"]), left_join(data["doy"], normales, by = "doy")$temp_moy)
+
+ggplot(rr, aes(A, gw(r), colour = saison)) +
+  geom_point(size = 0.6, alpha = 0.35) +
+  geom_smooth(method = "loess", span = 0.5, se = FALSE, linewidth = 0.9) +
+  scale_colour_manual(values = c("Hiver (nov.-mars)" = "#257de0", "Avril-octobre" = "#f47230"), name = NULL) +
+  guides(colour = guide_legend(override.aes = list(size = 3, alpha = 1))) +
+  labs(title = "Reste MSTL en fonction de l'écart de température à la normale",
+       subtitle = "Chaque point est un jour ; courbes lissées (loess) par saison",
+       x = "Anomalie de température lissée (°C)", y = "Reste r (GW)")
+```
+
+**Lecture.**
+
+* **En hiver, l'affirmation est vérifiée** : la corrélation entre $r_t$ et l'anomalie de température vaut `r tab_reste[["Corrélation r / anomalie"]][tab_reste$Saison == "Hiver (nov.-mars)"]`. L'anomalie seule explique `r tab_reste[["R² linéaire"]][tab_reste$Saison == "Hiver (nov.-mars)"]` de la variance du reste. La relation est quasi linéaire : chaque degré au-dessus de la normale fait baisser la consommation d'environ `r format(abs(tab_reste[["Pente λ (MW par °C)"]][tab_reste$Saison == "Hiver (nov.-mars)"]), big.mark = " ")` MW par rapport au profil saisonnier. Les points extrêmes en haut à gauche sont les vagues de froid de février 2012 et février 2018.
+* **D'avril à octobre, elle ne l'est pas.** La corrélation linéaire tombe à `r tab_reste[["Corrélation r / anomalie"]][tab_reste$Saison == "Avril-octobre"]`, mais ce chiffre sous-estime le rôle de la température, car le nuage forme un **V**. Un jour plus froid que la normale relance le chauffage (avril, octobre), et un jour plus chaud relance la climatisation (canicules, à droite du graphique) : les deux font **monter** la consommation. Même avec la forme en V, la température n'explique que `r tab_reste[["R² en V"]][tab_reste$Saison == "Avril-octobre"]` du reste (`r tab_reste[["R² en V + fériés"]][tab_reste$Saison == "Avril-octobre"]` avec les fériés). Le reste y reflète surtout le calendrier (ponts, août) et des chocs comme le confinement de 2020.
+* **Sur l'année entière**, la température (forme en V, différente selon la saison) explique `r percent(r2_annee, 1)` de la variance du reste, et `r percent(r2_annee_fer, 1)` avec les jours fériés. La formulation juste est donc : **le reste est dominé par les écarts de température en hiver ; le reste de l'année, il dépend surtout du calendrier et des chocs, la température n'y jouant qu'un rôle secondaire et non linéaire.**
+* Complément : la composante annuelle $s^{(365{,}25)}_t$ est elle-même corrélée à `r round(cor_s365, 2)` avec la température **normale** du jour de l'année. La saison annuelle est donc essentiellement la **climatologie moyenne**, et le reste contient l'**écart** à cette climatologie.
+
+Ces deux résultats justifient le choix des modèles : la température doit entrer comme variable explicative, avec un effet **non linéaire** (fort en hiver, faible en intersaison, et qui remonte avec la chaleur en été), d'où les degrés-jours de chauffage **et** de climatisation. Le calendrier doit être traité explicitement (fériés, ponts).
+
+## Stationnarité et autocorrélations
+
+On utilise deux tests aux hypothèses **opposées**, ce qui les rend complémentaires.
+
+* **ADF (Dickey-Fuller augmenté)** : on estime
+  $$\Delta y_t = c + \rho\, y_{t-1} + \sum_{i=1}^{p} \psi_i\, \Delta y_{t-i} + \eta_t ,$$
+  et on teste $H_0 : \rho = 0$ (racine unitaire, non stationnaire) contre $H_1 : \rho < 0$ (stationnaire).
+* **KPSS** : on écrit $y_t = \xi_t + \eta_t$ avec $\xi_t = \xi_{t-1} + u_t$, $\operatorname{Var}(u_t) = \sigma_u^2$, et on teste $H_0 : \sigma_u^2 = 0$ (stationnaire) contre $H_1 : \sigma_u^2 > 0$. La statistique est $\text{KPSS} = \frac{1}{n^2 \hat\lambda^2} \sum_{t=1}^n S_t^2$, où $S_t$ est la somme cumulée des résidus et $\hat\lambda^2$ un estimateur de leur variance de long terme.
+
+L'autocorrélation empirique au retard $k$ est $\hat\rho(k) = \dfrac{\sum_{t=k+1}^{n} (y_t - \bar y)(y_{t-k} - \bar y)}{\sum_{t=1}^{n} (y_t - \bar y)^2}$. L'autocorrélation partielle mesure le lien entre $y_t$ et $y_{t-k}$ une fois retiré l'effet des retards intermédiaires.
+
+```{r stationnarite}
+y <- data$consommation
+tests <- function(x, nom) data.frame(Série = nom,
+  `ADF p-value` = round(adf.test(x)$p.value, 3),
+  `KPSS p-value` = round(kpss.test(x, null = "Level")$p.value, 3), check.names = FALSE)
+rbind(tests(y, "C (niveau)"),
+      tests(diff(y, 7), "Δ7 C"),
+      tests(diff(diff(y, 7)), "Δ1 Δ7 C"))
+cat("ndiffs =", ndiffs(y), "| nsdiffs (période 7) =", nsdiffs(ts(y, frequency = 7)), "\n")
+```
+
+```{r acf, fig.height=5.5}
+par(mfrow = c(2, 2), mar = c(4, 4, 3, 1))
+Acf(y, lag.max = 400, main = "ACF de C")
+Pacf(y, lag.max = 60, main = "PACF de C")
+Acf(diff(y, 7), lag.max = 60, main = "ACF de Δ7 C")
+Pacf(diff(y, 7), lag.max = 60, main = "PACF de Δ7 C")
+par(mfrow = c(1, 1))
+```
+
+**Lecture.**
+
+* En niveau, l'ACF décroît très lentement et oscille avec une période d'un an. Les pics aux multiples de 7 traduisent le cycle hebdomadaire. KPSS rejette la stationnarité. L'ADF la « rejette » aussi (p < 0,01) : ce résultat contradictoire est classique en présence de saisonnalité déterministe forte, et l'ADF n'est pas fiable ici.
+* Après **une différence saisonnière à 7 jours**, KPSS ne rejette plus la stationnarité (p > 0,1) et l'ADF la confirme : `nsdiffs` = 1 pour la période 7. Les pics de l'ACF et de la PACF au lag 7 et à ses multiples appellent une **composante saisonnière** de période 7, et la PACF suggère une partie AR d'ordre 2 environ.
+* *Remarque méthodologique.* Une différenciation au **lag 30** ne correspond à aucune période réelle de la série : les mois n'ont pas 30 jours et aucun cycle de 30 jours n'existe dans la consommation.
+
+### Pourquoi différencier à 7 jours seulement, et pas aussi à 365 ?
+
+La série a **deux** saisonnalités. On pourrait vouloir appliquer $\Delta_7$ **et** $\Delta_{365}$. On ne le fait pas, et voici pourquoi.
+
+**L'effet d'une différence sur une composante périodique.** Toute composante périodique s'écrit comme une somme de sinusoïdes $A\cos(\omega t + \varphi)$, où $\omega = 2\pi j/7$ pour l'hebdomadaire et $\omega = 2\pi k/365{,}25$ pour l'annuelle. Or :
+
+$$
+\Delta_s \cos(\omega t + \varphi) = \cos(\omega t + \varphi) - \cos(\omega (t-s) + \varphi) = G_s(\omega)\,\cos(\omega t + \varphi'),
+\qquad G_s(\omega) = \left|1 - e^{-i\omega s}\right| = 2\left|\sin\!\left(\tfrac{\omega s}{2}\right)\right| .
+$$
+
+$\Delta_s$ **multiplie l'amplitude** de chaque sinusoïde par le **gain** $G_s(\omega)$. Une composante est supprimée quand $G_s = 0$, amplifiée quand $G_s > 1$. Pour un bruit blanc, $\operatorname{Var}(\varepsilon_t - \varepsilon_{t-s}) = 2\sigma^2$ : l'écart-type est multiplié par $\sqrt 2$, quel que soit $s$.
+
+```{r gain}
+gain <- function(omega, s) 2 * abs(sin(omega * s / 2))
+comp <- data.frame(
+  Composante = c(paste0("Hebdomadaire, harmonique j = ", 1:3),
+                 paste0("Annuelle, harmonique k = ", 1:4), "Bruit blanc (écart-type)"),
+  omega = c(2 * pi * (1:3) / 7, 2 * pi * (1:4) / 365.25, NA))
+comp$`Gain de Δ7`   <- round(ifelse(is.na(comp$omega), sqrt(2), gain(comp$omega, 7)), 3)
+comp$`Gain de Δ365` <- round(ifelse(is.na(comp$omega), sqrt(2), gain(comp$omega, 365)), 3)
+comp %>% select(-omega)
+
+# Vérification empirique : écart-type de la série après chaque différenciation
+data.frame(Série = c("Δ7 y", "Δ365 y", "Δ7 Δ365 y"),
+           `Écart-type` = round(c(sd(diff(y, 7)), sd(diff(y, 365)), sd(diff(diff(y, 365), 7))), 4),
+           `Observations perdues` = c(7, 365, 372), check.names = FALSE)
+```
+
+**Lecture.**
+
+1. **$\Delta_7$ supprime exactement la saisonnalité hebdomadaire** (gain nul) **et presque toute l'annuelle** : l'harmonique fondamentale annuelle ne garde que `r round(100*gain(2*pi/365.25, 7))` % de son amplitude. Une courbe annuelle lisse bouge très peu en 7 jours. C'est pourquoi KPSS accepte la stationnarité dès $\Delta_7 y_t$, sans différence annuelle.
+2. **$\Delta_{365}$ ne supprime pas la saisonnalité hebdomadaire, il l'amplifie.** Comme $365 = 52 \times 7 + 1$, $\Delta_{365}$ soustrait un mardi à un lundi. Les harmoniques hebdomadaires 2 et 3 sont **amplifiées** (gains `r round(gain(4*pi/7, 365), 2)` et `r round(gain(6*pi/7, 365), 2)`).
+3. **$\Delta_{365}$ ajoute la météo de l'année précédente.** Si $y_t = s_t + \beta\,\text{HDD}_t + u_t$, alors $\Delta_{365} y_t = \beta(\text{HDD}_t - \text{HDD}_{t-365}) + (u_t - u_{t-365})$ : on modélise la différence entre deux anomalies de température **indépendantes**. L'écart-type empirique le confirme : $\Delta_{365} y$ est `r round(sd(diff(y,365))/sd(diff(y,7)), 1)` fois plus dispersée que $\Delta_7 y$.
+4. **La saisonnalité annuelle est déterministe.** Si $y_t = s_t + u_t$ avec $s_t$ fixe et $u_t$ stationnaire, alors $\Delta_{365} y_t = u_t - u_{t-365}$, un MA de polynôme $1 - B^{365}$, qui a une **racine unitaire** : c'est une **sur-différenciation**, et le modèle n'est plus inversible. On perd aussi 365 observations, et un SARIMA de période 365 est pratiquement inestimable.
+
+**Conclusion.** On retire les deux saisonnalités, mais **pas avec le même outil** :
+
+* l'**hebdomadaire** par $\Delta_7$ (SARIMA) ou par 6 indicatrices de jour (ARIMAX, GBM) ;
+* l'**annuelle** par **régression** sur des termes de Fourier, et surtout sur la **température**, qui en est la cause physique :
+$$
+s^{(365{,}25)}_t \approx \sum_{k=1}^{K} \big( a_k \sin(\omega_k \tau_t) + b_k \cos(\omega_k \tau_t) \big), \qquad \omega_k = \frac{2\pi k}{365{,}25} .
+$$
+
+La section 5 compare explicitement un SARIMA avec $\Delta_7$ seul, puis avec $\Delta_7$ et des termes de Fourier, puis avec la température. Cela montre ce qu'apporte chaque étape.
+
+# Création de variables (feature engineering)
+
+```{r features}
+fourier_date <- function(dates, K) {        # termes de Fourier annuels définis sur la date
+  t <- as.numeric(dates - as.Date("2012-01-01"))
+  out <- do.call(cbind, lapply(1:K, function(k) cbind(sin(2*pi*k*t/365.25), cos(2*pi*k*t/365.25))))
+  colnames(out) <- paste0(rep(c("S", "C"), K), rep(1:K, each = 2)); out }
+
+add_features <- function(d, alpha = 0.7, s = 16) {
+  d <- d %>% arrange(date) %>% mutate(dow = wday(date, week_start = 1), m = month(date))
+  tl <- d$temp_moy
+  for (i in 2:nrow(d)) tl[i] <- alpha * tl[i - 1] + (1 - alpha) * d$temp_moy[i]
+  fer <- d$ferie
+  d %>% mutate(
+    temp_lisse = tl,
+    hdd   = pmax(s - temp_moy, 0),          # degrés-jours de chauffage (jour)
+    hdd_l = pmax(s - temp_lisse, 0),        # degrés-jours de chauffage (température lissée)
+    cdd   = pmax(temp_moy - 22, 0),         # degrés-jours de climatisation
+    we    = as.numeric(dow >= 6),
+    pont  = !ferie & ((dow == 5 & lag(fer, 1, FALSE)) | (dow == 1 & lead(fer, 1, FALSE))),
+    noel  = (m == 12 & day(date) >= 24) | (m == 1 & day(date) <= 2),
+    ete   = (m == 7 & day(date) >= 14) | (m == 8 & day(date) <= 25),
+    covid1 = date >= as.Date("2020-03-17") & date <= as.Date("2020-05-10"),
+    covid2 = date >  as.Date("2020-05-10") & date <= as.Date("2020-06-30"),
+    sobriete = date >= as.Date("2022-10-01"),
+    tendance = as.numeric(date - as.Date("2012-01-01")) / 365.25)
+}
+
+make_xreg <- function(f, K = 4, interactions = TRUE, trend = FALSE) {
+  dw <- sapply(2:7, function(j) as.numeric(f$dow == j)); colnames(dw) <- paste0("jour", 2:7)
+  X <- cbind(dw, ferie = f$ferie, pont = f$pont, noel = f$noel, ete = f$ete,
+             hdd = f$hdd, hdd_l = f$hdd_l, cdd = f$cdd,
+             covid1 = f$covid1, covid2 = f$covid2, sobriete = f$sobriete) * 1
+  if (trend) X <- cbind(X, tendance = f$tendance)
+  if (interactions) X <- cbind(X, hddl_we = f$hdd_l * f$we, hddl_sob = f$hdd_l * f$sobriete)
+  cbind(X, fourier_date(f$date, K))
+}
+```
+
+| Famille | Variables | Rôle |
+|---|---|---|
+| Calendrier | jour de la semaine (6 indicatrices), férié, pont, Noël (24/12-2/1), congés d'été (14/07-25/08) | saisonnalité hebdomadaire et effets d'activité |
+| Saison annuelle | $K$ paires de Fourier $\sin(2\pi k t/365{,}25)$, $\cos(\cdot)$ | éclairage (durée du jour) et rythme annuel non thermique |
+| Température | degrés-jours de chauffage (jour et lissés), degrés-jours de climatisation | effet météo non linéaire et inertie thermique |
+| Interactions | chauffage × week-end, chauffage × sobriété | sensibilité au froid plus faible le week-end et depuis 2022 |
+| Ruptures | confinement 1, déconfinement, sobriété (depuis 10/2022) | chocs structurels |
+| Retards (GBM J+1) | consommation J-1 et J-7, température J-1 | dynamique de court terme |
+
+**Définitions.**
+
+* Degrés-jours de chauffage et de climatisation, avec le seuil $s$ :
+$$\text{HDD}_t = (s - T_t)^+, \qquad \text{HDD}^L_t = (s - \tilde T_t)^+, \qquad \text{CDD}_t = (T_t - 22)^+ .$$
+* Termes de Fourier annuels, $k = 1, \dots, K$ : $\sin(\omega_k \tau_t)$ et $\cos(\omega_k \tau_t)$ avec $\omega_k = 2\pi k / 365{,}25$. La période 365,25 absorbe les années bissextiles. $K$ paires approchent toute fonction périodique lisse (série de Fourier tronquée).
+* Calendrier : $D_{j,t} = \mathbb 1\{t \text{ est le jour } j\}$ ($j = 2$ mardi, …, $7$ dimanche, le lundi étant la référence), $W_t = \mathbb 1\{t \text{ samedi ou dimanche}\}$, $F_t$ férié, et le pont
+$$P_t = (1 - F_t)\left[\mathbb 1\{t \text{ vendredi}\}\,F_{t-1} + \mathbb 1\{t \text{ lundi}\}\,F_{t+1}\right] .$$
+* Indicatrices de période : $N_t$ (Noël, 24/12-02/01), $E_t$ (congés d'été, 14/07-25/08), $V^{(1)}_t$ (confinement, 17/03-10/05/2020), $V^{(2)}_t$ (déconfinement, 11/05-30/06/2020), $R_t$ (sobriété, à partir du 01/10/2022).
+
+# Découpage apprentissage / validation / test
+
+```{r split}
+f_all <- add_features(data)
+f <- f_all %>% filter(!temp_imputee)            # jours avec température observée
+d_train <- f$date <= as.Date("2023-12-31")       # apprentissage pour le réglage
+d_valid <- year(f$date) == 2024                  # validation : choix des spécifications
+tr <- f$date <= as.Date("2024-12-31")            # apprentissage final : 2012-2024
+te <- !tr                                        # test : 01/01/2025 -> 19/11/2026
+cat("Apprentissage final :", sum(tr), "jours | Test :", sum(te), "jours (",
+    format(min(f$date[te])), "->", format(max(f$date[te])), ")\n")
+```
+
+Le découpage est **chronologique** : il n'y a jamais de futur dans l'apprentissage.
+
+* **Réglage** : apprentissage 2012-2023 et **validation sur 2024**. Les choix (lissage, seuil, Fourier, interactions, nombre d'arbres) sont faits ici uniquement.
+* **Test final** : modèles réestimés sur 2012-2024 puis évalués **une seule fois** sur les **688 jours** du 01/01/2025 au 19/11/2026, soit près de deux hivers complets.
+
+Deux usages opérationnels sont évalués séparément :
+
+1. **J+1 (court terme)** : prévoir le lendemain en connaissant la consommation jusqu'à la veille. C'est l'usage de RTE et la comparaison directe avec `prevision_j1`.
+2. **Long horizon (ex post)** : prévoir les 688 jours d'un coup à partir de 2024, en ne connaissant que le calendrier et la température réalisée. Cela mesure la qualité structurelle du modèle, sans « béquille » autorégressive.
+
+Formellement, avec $x_t$ le vecteur des variables explicatives et $T_0$ = 31/12/2024 :
+
+$$
+\text{J+1 :}\quad \hat y_{t \mid t-1} = \mathbb E\left[y_t \mid y_1, \dots, y_{t-1};\ x_1, \dots, x_t\right],
+\qquad
+\text{long horizon :}\quad \hat y_{T_0+h \mid T_0} = \mathbb E\left[y_{T_0+h} \mid y_1, \dots, y_{T_0};\ x_1, \dots, x_{T_0+h}\right], \quad h = 1, \dots, 688 .
+$$
+
+Comme on modélise la série brute, les prévisions sont directement en MW : $\hat C_t = \hat y_t$, sans retransformation.
+
+> **Honnêteté de la comparaison avec RTE.** Nos modèles utilisent la **température observée** du jour prévu, alors que RTE dispose seulement d'une **prévision météo** la veille. Nos modèles J+1 connaissent aussi la consommation complète de J-1, que RTE n'a pas forcément au moment de publier. Notre avantage est donc partiellement « oracle ». Un écart de prévision de température de 1 °C en hiver coûte environ 2 GW, soit 3 %. Battre RTE de quelques dixièmes de point ne prouve donc pas une supériorité opérationnelle.
+
+```{r metriques}
+metriques <- function(prev, obs, nom) data.frame(
+  Modèle = nom,
+  `MAE (MW)` = round(mean(abs(prev - obs))),
+  `RMSE (MW)` = round(sqrt(mean((prev - obs)^2))),
+  `MAPE (%)` = round(100 * mean(abs(prev - obs) / obs), 2),
+  `Biais (%)` = round(100 * mean((prev - obs) / obs), 2), check.names = FALSE)
+```
+
+Sur les $n$ jours du test :
+
+$$
+\text{MAE} = \frac1n \sum_t |C_t - \hat C_t|, \qquad
+\text{RMSE} = \sqrt{\frac1n \sum_t (C_t - \hat C_t)^2}, \qquad
+\text{MAPE} = \frac{100}{n} \sum_t \frac{|C_t - \hat C_t|}{C_t}, \qquad
+\text{Biais} = \frac{100}{n} \sum_t \frac{\hat C_t - C_t}{C_t} .
+$$
+
+La MAE et la RMSE s'expriment en MW. La RMSE pénalise davantage les grosses erreurs, ce qui compte pour la sécurité du système. La MAPE est sans unité et comparable d'une saison à l'autre. Un biais négatif signifie une **sous-prévision**.
+
+# Modélisation et validation
+
+## Réglage sur l'année 2024
+
+### Régression : lissage de la température, seuil et spécification
+
+```{r reglage_temp}
+grille <- expand.grid(alpha = c(0.5, 0.6, 0.7, 0.8, 0.9), s = c(15, 16, 17))
+grille$MAPE_2024 <- apply(grille, 1, function(g) {
+  ff <- add_features(data %>% filter(!temp_imputee), g["alpha"], g["s"])
+  X <- make_xreg(ff); a <- ff$date <= as.Date("2023-12-31"); v <- year(ff$date) == 2024
+  fit <- lm(ff$consommation[a] ~ X[a, ])
+  p <- cbind(1, X[v, ]) %*% coef(fit); o <- ff$consommation[v]
+  round(100 * mean(abs(p - o) / o), 3) })
+grille %>% arrange(MAPE_2024) %>% head(5)
+alpha_opt <- grille$alpha[which.min(grille$MAPE_2024)]
+s_opt     <- grille$s[which.min(grille$MAPE_2024)]
+# On reconstruit les variables avec les paramètres retenus (mêmes lignes, donc mêmes masques tr / te)
+f_all <- add_features(data, alpha_opt, s_opt)
+f <- f_all %>% filter(!temp_imputee)
+```
+
+```{r reglage_spec}
+specs <- list("Base + tendance linéaire" = list(K = 4, interactions = FALSE, trend = TRUE),
+              "Base sans tendance"        = list(K = 4, interactions = FALSE, trend = FALSE),
+              "Interactions, K = 4"       = list(K = 4, interactions = TRUE,  trend = FALSE),
+              "Interactions, K = 6"       = list(K = 6, interactions = TRUE,  trend = FALSE),
+              "Interactions + tendance"   = list(K = 4, interactions = TRUE,  trend = TRUE))
+do.call(rbind, lapply(names(specs), function(n) {
+  X <- do.call(make_xreg, c(list(f), specs[[n]]))
+  fit <- lm(f$consommation[d_train] ~ X[d_train, ])
+  p <- cbind(1, X[d_valid, ]) %*% coef(fit)
+  metriques(p, f$consommation[d_valid], n) }))
+```
+
+On retient le lissage $\alpha =$ `r alpha_opt` (demi-vie d'environ `r round(log(0.5)/log(alpha_opt), 1)` jour) et le seuil de `r s_opt` °C. Les écarts entre les meilleures combinaisons sont minimes, donc le choix est robuste. On retient aussi la **spécification « Interactions, K = 4 » sans tendance linéaire**. Extrapoler une tendance linéaire **dégrade** la prévision : la baisse de long terme n'est pas linéaire, elle procède par ruptures.
+
+### Niveau ou log ?
+
+On aurait pu modéliser $\log C_t$ au lieu de $C_t$, comme on le fait souvent pour des séries de consommation. Le log est un cas particulier de la **transformation de Box-Cox**
+
+$$
+C^{(\lambda)}_t = \begin{cases} \dfrac{C_t^{\lambda} - 1}{\lambda} & \lambda \neq 0, \\[6pt] \log C_t & \lambda = 0 . \end{cases}
+$$
+
+Trois arguments sont classiquement avancés en faveur du log. On les confronte aux données.
+
+**1. Des effets multiplicatifs ?** En log, un effet $\gamma$ est un **pourcentage** fixe, $100(e^{\gamma}-1)$ % : un dimanche retirerait plus de MW en hiver, où le niveau est haut, qu'en été.
+
+```{r log_dimanche}
+saison3 <- function(dt) ifelse(month(dt) %in% c(12, 1, 2), "Hiver (déc.-fév.)",
+                        ifelse(month(dt) %in% 6:8, "Été (juin-août)", "Intersaison"))
+data %>% mutate(dow = wday(date, week_start = 1), sem = floor_date(date, "week", week_start = 1)) %>%
+  group_by(sem) %>%
+  summarise(Saison = saison3(first(date)), ouvre = mean(consommation[dow %in% 2:5 & !ferie]),
+            dim = consommation[dow == 7][1]) %>%
+  filter(!is.na(dim), !is.na(ouvre)) %>%
+  group_by(Saison) %>%
+  summarise(Semaines = n(), `Effet dimanche (MW)` = round(mean(dim - ouvre)),
+            `Effet dimanche (%)` = round(100 * mean(dim / ouvre - 1), 1))
+```
+
+**Ce n'est pas le cas.** Le dimanche retire à peu près le **même nombre de MW** toute l'année (environ 7,5 GW par rapport à un mardi-vendredi), donc un pourcentage plus faible en hiver. Une partie de l'activité s'arrête le dimanche (industrie, tertiaire), mais le chauffage continue de tourner. L'effet est donc plutôt **additif**, ce qui est exactement la structure d'un modèle **en niveau**. Ce premier argument plaide donc pour la série brute.
+
+**2. Stabiliser la variance ?** Les variations de la série brute sont nettement plus fortes en hiver. La méthode de Guerrero choisit le $\lambda$ qui rend le rapport $\text{écart-type} / \text{moyenne}^{1-\lambda}$ le plus constant possible entre sous-séries :
+
+```{r log_guerrero}
+lambda_g <- BoxCox.lambda(ts(data$consommation, frequency = 7), method = "guerrero")
+round(lambda_g, 3)
+```
+
+Elle donne $\hat\lambda =$ `r round(lambda_g, 2)`, très proche de 0 : le log est la transformation indiquée **pour la série brute**. Mais une fois la température dans le modèle, l'hétéroscédasticité résiduelle est faible dans les deux cas (voir le tableau ci-dessous) : l'argument perd l'essentiel de sa force.
+
+**3. Une perte adaptée à la métrique.** L'erreur sur l'échelle log est approximativement une **erreur relative** :
+
+$$
+\log C_t - \log \hat C_t = \log\!\left(1 + \frac{C_t - \hat C_t}{\hat C_t}\right) \approx \frac{C_t - \hat C_t}{C_t} .
+$$
+
+Estimer par moindres carrés sur $\log C_t$ revient donc à minimiser la somme des **erreurs relatives au carré**, ce qui est cohérent avec la MAPE utilisée pour juger les modèles. Le log garantit aussi des prévisions positives et des intervalles asymétriques, plus larges vers le haut.
+
+**Le test qui tranche : la validation 2024.** Même spécification, estimée sur 2012-2023, en log et en niveau :
+
+```{r log_vs_niveau}
+X_sel <- make_xreg(f)
+fit_log <- lm(log(f$consommation[d_train]) ~ X_sel[d_train, ])
+fit_niv <- lm(f$consommation[d_train] ~ X_sel[d_train, ])
+p_log <- as.numeric(exp(cbind(1, X_sel[d_valid, ]) %*% coef(fit_log)))
+p_niv <- as.numeric(cbind(1, X_sel[d_valid, ]) %*% coef(fit_niv))
+o_v <- f$consommation[d_valid]; hiv <- month(f$date[d_valid]) %in% c(11, 12, 1, 2, 3)
+hiv_tr <- month(f$date[d_train]) %in% c(11, 12, 1, 2, 3)
+mape_k <- function(p, k) round(100 * mean(abs(p[k] - o_v[k]) / o_v[k]), 2)
+ligne <- function(p, fit, nom) {
+  m <- metriques(p, o_v, nom)
+  m$`MAPE hiver (%)` <- mape_k(p, hiv); m$`MAPE avril-oct. (%)` <- mape_k(p, !hiv)
+  m$`Écart-type résidus hiver / été` <- round(sd(residuals(fit)[hiv_tr]) / sd(residuals(fit)[!hiv_tr]), 2)
+  m }
+cmp_log <- rbind(ligne(p_log, fit_log, "Modèle en log"), ligne(p_niv, fit_niv, "Modèle en niveau"))
+cmp_log
+```
+
+Le modèle en log est un peu meilleur sur 2024 (MAPE `r cmp_log[1, "MAPE (%)"]` % contre `r cmp_log[2, "MAPE (%)"]` %). **On retient pourtant la série brute**, pour trois raisons :
+
+* l'écart est modeste (`r round(cmp_log[2, "MAPE (%)"] - cmp_log[1, "MAPE (%)"], 2)` point de MAPE) ;
+* la structure **additive** du niveau correspond à ce qu'on observe pour le dimanche (argument 1) ;
+* les coefficients se lisent **directement en MW** (« le dimanche retire 6 GW »), sans conversion $100(e^\gamma - 1)$, ce qui rend le modèle plus lisible pour un opérateur du système électrique.
+
+La contrepartie est une **variance résiduelle plus forte en hiver** qu'en été (rapport `r cmp_log[2, "Écart-type résidus hiver / été"]` contre `r cmp_log[1, "Écart-type résidus hiver / été"]` en log). Ses conséquences sur les intervalles de prévision sont mesurées à la section 6.5. Le GBM est de toute façon ajusté en niveau : les arbres capturent directement les interactions (dimanche × froid) et n'ont pas besoin de transformation.
+
+### GBM : nombre d'arbres
+
+```{r reglage_gbm}
+X_all <- make_xreg(f)
+gbm_df <- function(f, X, lags = FALSE) {
+  D <- data.frame(y = f$consommation, X[, !grepl("^[SC][0-9]", colnames(X))],
+                  doy = yday(f$date), temp = f$temp_moy, temp_lisse = f$temp_lisse,
+                  tmin = f$temp_min, tmax = f$temp_max)
+  if (lags) D <- D %>% mutate(lag1 = lag(f$consommation, 1), lag7 = lag(f$consommation, 7),
+                              temp_j1 = lag(f$temp_moy, 1))
+  D }
+D_long <- gbm_df(f, X_all)
+set.seed(2026)
+g_val <- gbm(y ~ ., data = D_long[d_train, ], distribution = "gaussian", n.trees = 5000,
+             interaction.depth = 5, shrinkage = 0.02, bag.fraction = 0.7)
+nt <- c(500, 1000, 2000, 3000, 4000, 5000)
+P <- predict(g_val, D_long[d_valid, ], n.trees = nt); o <- f$consommation[d_valid]
+data.frame(n.trees = nt, MAPE_2024 = round(100 * colMeans(abs(P - o) / o), 3))
+```
+
+Le gain devient marginal au-delà de 3 000 arbres. On retient **3 000 arbres, profondeur 5, taux d'apprentissage 0,02**.
+
+## Estimation des modèles finaux (2012-2024)
+
+On compare **sept approches**, des plus simples aux plus riches. Les quatre premières n'utilisent pas la température, ce qui permet de mesurer ce qu'apporte chaque étape.
+
+| Modèle | Saisonnalité hebdomadaire | Saisonnalité annuelle | Température |
+|---|---|---|---|
+| M0 Naïf saisonnier | reprise de $C_{t-7}$ | non | non |
+| M1 SARIMA | $\Delta_7$ | non | non |
+| M2 SARIMA + Fourier | $\Delta_7$ | Fourier | non |
+| M3 MSTL-ETS | décomposition | décomposition | non |
+| M4 ARIMAX | indicatrices | Fourier | oui |
+| M5 GBM | indicatrices | jour de l'année | oui |
+| M6 Combinaison | moyenne de M4 et M5 | | oui |
+
+```{r fit_univaries}
+y_tr <- f$consommation[tr]; h <- sum(te); obs <- f$consommation[te]
+fit_sarima <- auto.arima(ts(y_tr, frequency = 7), D = 1, stepwise = TRUE, approximation = TRUE)
+fit_sarima
+fit_mstl <- stlf(msts(y_tr, seasonal.periods = c(7, 365.25)), h = h, method = "ets")
+```
+
+### M0 — Naïf saisonnier
+
+On reprend la valeur du même jour de la semaine précédente :
+
+$$
+\hat C_{t \mid t-1} = C_{t-7}, \qquad \hat C_{T_0+h \mid T_0} = C_{T_0 - 7 + ((h-1) \bmod 7) + 1}.
+$$
+
+À long horizon, il répète indéfiniment la dernière semaine connue (fin décembre 2024).
+
+### M1 — SARIMA (saisonnalité hebdomadaire seule)
+
+La forme générale d'un SARIMA$(p,d,q)(P,D,Q)_7$ est :
+
+$$
+\phi_p(B)\,\Phi_P(B^7)\,\Delta^d\,\Delta_7^D\, y_t = \theta_q(B)\,\Theta_Q(B^7)\,\varepsilon_t ,
+$$
+
+avec les polynômes $\phi_p(B) = 1 - \phi_1 B - \dots - \phi_p B^p$ (AR), $\Phi_P(B^7) = 1 - \Phi_1 B^7 - \dots - \Phi_P B^{7P}$ (AR saisonnier), $\theta_q(B) = 1 + \theta_1 B + \dots + \theta_q B^q$ (MA) et $\Theta_Q(B^7) = 1 + \Theta_1 B^7 + \dots$ (MA saisonnier). Les ordres sont choisis par `auto.arima`, qui minimise le critère
+
+$$
+\text{AICc} = -2 \log L + 2k + \frac{2k(k+1)}{n-k-1}, \qquad k = \text{nombre de paramètres},
+$$
+
+et les coefficients sont estimés par maximum de vraisemblance.
+
+```{r eq_sarima, include=FALSE}
+m1 <- arma_parts(fit_sarima)
+```
+
+Le modèle retenu est un SARIMA$`r m1$ordre`$ :
+
+$$
+`r m1$ar` `r m1$sar`\, `r m1$diffs`\, y_t = `r m1$ma` `r m1$sma`\, \varepsilon_t , \qquad \hat\sigma = `r m1$sigma` .
+$$
+
+Ce modèle **ne contient rien pour la saison annuelle**. À long horizon, les termes ARMA s'éteignent et la prévision converge vers un simple profil hebdomadaire répété : le modèle « oublie » l'hiver.
+
+### M2 — SARIMA + Fourier (les deux saisonnalités, sans température)
+
+C'est le modèle qui répond directement à la question « pourquoi ne pas retirer les deux saisonnalités ? ». L'hebdomadaire est retirée par $\Delta_7$, l'annuelle par régression sur $K = 4$ paires de Fourier. On estime une **régression à erreurs SARIMA** :
+
+$$
+y_t = \sum_{k=1}^{4} \big( a_k \sin(\omega_k \tau_t) + b_k \cos(\omega_k \tau_t) \big) + u_t ,
+\qquad
+\phi(B)\,\Phi(B^7)\,\Delta_7\, u_t = \theta(B)\,\Theta(B^7)\,\varepsilon_t .
+$$
+
+C'est équivalent à appliquer $\Delta_7$ des deux côtés : $\Delta_7 y_t = \sum_k \big( a_k\, \Delta_7 \sin(\omega_k \tau_t) + b_k\, \Delta_7 \cos(\omega_k \tau_t) \big) + \Delta_7 u_t$.
+
+```{r fit_sarima_fourier}
+F_all <- fourier_date(f$date, 4)
+fit_sarima_f <- auto.arima(ts(y_tr, frequency = 7), xreg = F_all[tr, ], D = 1,
+                           stepwise = TRUE, approximation = TRUE)
+fit_sarima_f
+m2 <- arma_parts(fit_sarima_f)
+cf <- coef(fit_sarima_f)[colnames(F_all)]
+```
+
+Modèle estimé, avec des erreurs SARIMA$`r m2$ordre`$ :
+
+$$
+\begin{aligned}
+y_t &= `r num_tex(cf["S1"], 0)`\sin(\omega_1 \tau_t) + `r num_tex(cf["C1"], 0)`\cos(\omega_1 \tau_t) + `r num_tex(cf["S2"], 0)`\sin(\omega_2 \tau_t) + `r num_tex(cf["C2"], 0)`\cos(\omega_2 \tau_t) + \dots + u_t ,\\
+& `r m2$ar` `r m2$sar`\, `r m2$diffs`\, u_t = `r m2$ma` `r m2$sma`\, \varepsilon_t , \qquad \hat\sigma = `r m2$sigma` .
+\end{aligned}
+$$
+
+Le terme dominant est $\cos(\omega_1 \tau_t)$, positif : il est maximal en début d'année ($\tau_t \equiv 0$), c'est-à-dire en plein hiver.
+
+### M3 — MSTL-ETS
+
+On désaisonnalise par MSTL, puis on prévoit la série désaisonnalisée $a_t = y_t - \hat s^{(7)}_t - \hat s^{(365{,}25)}_t$ par lissage exponentiel. Le modèle choisi par AICc est un **`r trimws(sub("STL +", "", fit_mstl$method, fixed = TRUE))`**, c'est-à-dire un niveau local :
+
+$$
+a_t = \ell_{t-1} + e_t, \qquad \ell_t = \ell_{t-1} + \alpha_{\text{ETS}}\, e_t ,
+\qquad
+\hat y_{T_0+h \mid T_0} = \ell_{T_0} + \hat s^{(7)}_{T_0+h-7\lceil h/7 \rceil} + \hat s^{(365{,}25)}_{T_0+h-365\lceil h/365 \rceil} .
+$$
+
+Les deux profils saisonniers sont reconduits à l'identique : on répète le dernier cycle connu de chacun. Le modèle prévoit donc un hiver « moyen », quelle que soit la météo réelle.
+
+### M4 — ARIMAX : régression à erreurs ARMA
+
+C'est le modèle principal. La partie **régression** capte le calendrier, la saison annuelle, la température et les ruptures. La partie **ARMA** capte la dynamique résiduelle :
+
+$$
+\begin{aligned}
+y_t = \beta_0 &+ \sum_{j=2}^{7} \gamma_j D_{j,t} + \delta_F F_t + \delta_P P_t + \delta_N N_t + \delta_E E_t \\
+&+ \beta_1\, \text{HDD}_t + \beta_2\, \text{HDD}^L_t + \beta_3\, \text{CDD}_t + \beta_4\, \text{HDD}^L_t W_t + \beta_5\, \text{HDD}^L_t R_t \\
+&+ \kappa_1 V^{(1)}_t + \kappa_2 V^{(2)}_t + \kappa_3 R_t + \sum_{k=1}^{4} \big( a_k \sin(\omega_k \tau_t) + b_k \cos(\omega_k \tau_t) \big) + u_t , \\[4pt]
+\phi_p(B)\, u_t &= \theta_q(B)\, \varepsilon_t .
+\end{aligned}
+$$
+
+On l'écrit aussi $y_t = x_t^\top \beta + u_t$. Comme $y_t = C_t$ est en MW, **chaque coefficient se lit directement en MW**. Par exemple, $\gamma_7$ est l'écart moyen entre un dimanche et un lundi, à température, saison et calendrier égaux.
+
+```{r fit_arimax}
+# Erreurs stationnaires imposées (d = 0) : le calendrier, la saison et les ruptures sont déjà
+# dans la régression ; une racine unitaire rendrait les indicatrices de rupture non identifiables
+# et ferait dériver les prévisions à long horizon.
+fit_arimax <- auto.arima(y_tr, xreg = X_all[tr, ], seasonal = FALSE, d = 0)
+fit_arimax
+# Variante laissée libre : auto.arima choisit alors des erreurs intégrées I(1)
+fit_arimax_i1 <- auto.arima(y_tr, xreg = X_all[tr, ], seasonal = FALSE)
+fit_arimax_i1$arma[c(1, 6, 2)]   # ordres (p, d, q) retenus
+m4 <- arma_parts(fit_arimax)
+```
+
+L'erreur $u_t$ estimée suit un ARMA$(`r fit_arimax$arma[1]`, `r fit_arimax$arma[2]`)$ :
+
+$$
+\begin{aligned}
+& `r m4$ar`\, u_t \\
+&\qquad = `r m4$ma`\, \varepsilon_t , \qquad \hat\sigma = `r m4$sigma` .
+\end{aligned}
+$$
+
+L'écart-type $\hat\sigma$ correspond à une erreur J+1 typique d'environ `r format(round(sqrt(fit_arimax$sigma2)), big.mark = " ")` MW (`r round(100*sqrt(fit_arimax$sigma2)/mean(y_tr), 1)` % du niveau moyen), contre `r format(round(sqrt(fit_sarima$sigma2)), big.mark = " ")` MW pour le SARIMA (M1).
+
+**Pourquoi imposer $d = 0$ ?** Sans contrainte, `auto.arima` retient des erreurs **ARIMA(`r paste(fit_arimax_i1$arma[c(1,6,2)], collapse=",")`)**, intégrées, soit $\phi(B)\,\Delta u_t = \theta(B)\,\varepsilon_t$ : le test KPSS interne voit la persistance laissée par les ruptures de niveau. La différence entre les deux se voit dans la prévision à long horizon :
+
+$$
+\hat y_{T_0+h \mid T_0} = x_{T_0+h}^\top \hat\beta + \hat u_{T_0+h \mid T_0},
+\qquad
+\hat u_{T_0+h \mid T_0} \xrightarrow[h \to \infty]{} \begin{cases} 0 & \text{si } d = 0 \text{ (retour à la régression)},\\ \text{une constante} \approx u_{T_0} & \text{si } d = 1 \text{ (l'écart de fin 2024 est prolongé)}.\end{cases}
+$$
+
+On garde la variante intégrée (« ARIMAX I(1) ») comme point de comparaison. En J+1, elle est même un peu meilleure, car elle suit plus vite les changements de niveau. Mais elle dérive fortement à long horizon (section 6).
+
+```{r coefs_arimax}
+co <- coef(fit_arimax); se <- sqrt(diag(fit_arimax$var.coef))
+sel <- c("jour6", "jour7", "ferie", "pont", "noel", "ete", "hdd", "hdd_l", "cdd",
+         "hddl_we", "hddl_sob", "covid1", "covid2", "sobriete")
+symb <- c("\\gamma_6", "\\gamma_7", "\\delta_F", "\\delta_P", "\\delta_N", "\\delta_E", "\\beta_1", "\\beta_2",
+          "\\beta_3", "\\beta_4", "\\beta_5", "\\kappa_1", "\\kappa_2", "\\kappa_3")
+data.frame(Paramètre = paste0("$", symb, "$"), Variable = sel, `Estimation (MW)` = round(co[sel]),
+           `Écart-type` = round(se[sel]), `t` = round(co[sel] / se[sel], 1),
+           check.names = FALSE, row.names = NULL)
+```
+
+```{r eff, include=FALSE}
+eff <- function(v) format(round(co[v]), big.mark = " ")   # effet en MW
+```
+
+**Lecture des coefficients** (en MW, à température, saison et calendrier donnés) :
+
+* **calendrier** : samedi **`r eff("jour6")` MW**, dimanche **`r eff("jour7")` MW** par rapport au lundi. Effet supplémentaire d'un jour férié : **`r eff("ferie")` MW** ; d'un pont : `r eff("pont")` MW ; de la période de Noël : `r eff("noel")` MW. L'indicatrice des congés d'été n'est pas significative (`r eff("ete")` MW, $t$ = `r round(co["ete"]/se["ete"], 1)`) : le creux d'août est déjà porté par les termes de Fourier ;
+* **chauffage** : **+`r format(round(co["hdd"] + co["hdd_l"]), big.mark = " ")` MW par degré-jour** en semaine (`r round(co["hdd"])` pour le jour même, `r format(round(co["hdd_l"]), big.mark = " ")` pour la température lissée), soit environ 2 GW par °C sous le seuil de `r s_opt` °C. C'est cohérent avec le gradient de `r round(grad[1])` MW/°C de l'analyse exploratoire. L'interaction avec le week-end vaut seulement `r round(co["hddl_we"])` MW par degré-jour : en MW, le froid pèse **presque autant le week-end qu'en semaine**, ce qui confirme la structure additive ;
+* **climatisation** : **+`r round(co["cdd"])` MW par degré** au-delà de 22 °C ;
+* **1er confinement** : **`r eff("covid1")` MW**, puis `r eff("covid2")` MW au déconfinement ;
+* **crise de 2022** : décalage de niveau de **`r eff("sobriete")` MW** depuis octobre 2022 (environ `r round(100*co["sobriete"]/mean(y_tr), 1)` % du niveau moyen), et une thermosensibilité réduite de `r abs(round(co["hddl_sob"]))` MW par degré-jour, soit environ `r round(100*abs(co["hddl_sob"])/(co["hdd"]+co["hdd_l"]))` % ($t$ = `r round(co["hddl_sob"]/se["hddl_sob"], 1)`) : la sobriété a porté à la fois sur le niveau et sur le chauffage. Cette « marche » est supposée permanente. Si la consommation se redresse ensuite, le modèle le verra comme un biais (voir le test).
+
+### M5 — Gradient boosting (GBM)
+
+Le GBM construit la prévision comme une **somme d'arbres de régression** ajoutés un par un. Chaque nouvel arbre corrige les erreurs des précédents :
+
+$$
+\hat C(x) = F_M(x) = F_0 + \nu \sum_{m=1}^{M} h_m(x), \qquad F_0 = \bar C .
+$$
+
+À l'étape $m$, on calcule les **pseudo-résidus** $r_i^{(m)} = C_i - F_{m-1}(x_i)$, qui sont l'opposé du gradient de la perte quadratique $\tfrac12 (C_i - F(x_i))^2$. On ajuste ensuite un arbre $h_m$ de profondeur 5 sur ces résidus, à partir d'un sous-échantillon aléatoire de 70 % des jours. On retient $M = 3\,000$ arbres et un taux d'apprentissage $\nu = 0{,}02$. Le modèle cherche ainsi
+
+$$
+\min_F \sum_{i} \big( C_i - F(x_i) \big)^2
+$$
+
+sans imposer de forme à la relation. Les seuils de température et les interactions (froid × week-end, etc.) sont **appris** au lieu d'être spécifiés. Le GBM est ajusté directement sur $C_t$ en MW. Pour la prévision J+1, on ajoute aux variables $x_t$ les retards $C_{t-1}$, $C_{t-7}$ et $T_{t-1}$.
+
+```{r fit_gbm}
+set.seed(2026)
+fit_gbm <- gbm(y ~ ., data = D_long[tr, ], distribution = "gaussian", n.trees = 3000,
+               interaction.depth = 5, shrinkage = 0.02, bag.fraction = 0.7)
+D_j1 <- gbm_df(f, X_all, lags = TRUE)
+ok <- complete.cases(D_j1)
+set.seed(2026)
+fit_gbm_j1 <- gbm(y ~ ., data = D_j1[tr & ok, ], distribution = "gaussian", n.trees = 3000,
+                  interaction.depth = 5, shrinkage = 0.02, bag.fraction = 0.7)
+```
+
+```{r importance, fig.height=4}
+imp <- summary(fit_gbm, plotit = FALSE) %>% head(12)
+ggplot(imp, aes(reorder(var, rel.inf), rel.inf)) + geom_col(fill = "#f47230", width = 0.6) +
+  coord_flip() + labs(title = "GBM (long horizon) : importance relative des variables",
+                      x = NULL, y = "Importance relative (%)")
+```
+
+L'importance d'une variable est la réduction totale de la perte quadratique obtenue par les coupures faites sur cette variable, sommée sur les $M$ arbres et normalisée à 100 %. La température (brute et lissée, degrés-jours) domine largement, devant le calendrier (week-end, jour de l'année). C'est cohérent avec l'analyse exploratoire.
+
+### M6 — Combinaison
+
+$$
+\hat C^{\text{comb}}_t = \tfrac12 \left( \hat C^{\text{ARIMAX}}_t + \hat C^{\text{GBM}}_t \right) .
+$$
+
+Si les deux erreurs ont des variances $\sigma_A^2$ et $\sigma_G^2$ et une corrélation $\rho$, l'erreur de la moyenne a pour variance $\tfrac14 \left( \sigma_A^2 + \sigma_G^2 + 2\rho\,\sigma_A \sigma_G \right)$. Elle est inférieure à la plus petite des deux dès que $\rho$ n'est pas trop proche de 1. Les deux modèles se trompent différemment (paramétrique contre arbres), d'où le gain.
+
+## Diagnostic des résidus de l'ARIMAX
+
+```{r residus, fig.height=5}
+res <- residuals(fit_arimax)
+par(mfrow = c(2, 2), mar = c(4, 4, 3, 1))
+plot(f$date[tr], res, type = "l", col = "#257de0", main = "Résidus (MW)", xlab = "", ylab = "")
+Acf(res, lag.max = 60, main = "ACF des résidus")
+hist(res, breaks = 80, col = "#cce3fd", border = "white", main = "Distribution", xlab = "")
+qqnorm(res, pch = 20, cex = 0.4, main = "QQ-plot"); qqline(res, col = "#f47230")
+par(mfrow = c(1, 1))
+Box.test(res, lag = 14, type = "Ljung-Box", fitdf = length(fit_arimax$model$phi) + length(fit_arimax$model$theta))
+```
+
+```{r outliers}
+# Jours les plus mal expliqués : candidats « outliers »
+data.frame(date = f$date[tr], conso = round(f$consommation[tr]), residu_MW = round(as.numeric(res)),
+           residu_pct = round(100 * as.numeric(res) / f$consommation[tr], 1)) %>%
+  arrange(desc(abs(residu_MW))) %>% head(10)
+```
+
+Le test de **Ljung-Box** vérifie l'absence d'autocorrélation des résidus $\hat\varepsilon_t$ jusqu'au retard $m$ :
+
+$$
+Q = n(n+2) \sum_{k=1}^{m} \frac{\hat\rho_k^2}{n-k} \ \underset{H_0}{\sim}\ \chi^2_{m - p - q},
+\qquad H_0 : \rho_1 = \dots = \rho_m = 0 .
+$$
+
+Les résidus sont centrés et leur ACF est presque blanche. Quelques autocorrélations significatives subsistent aux lags 7 et 14, et le test de Ljung-Box rejette la blancheur stricte, ce qui est attendu sur près de 4 800 observations. Les résidus ont des **queues épaisses** : les plus gros écarts sont concentrés sur des **jours atypiques**. Les écarts négatifs sont des lendemains de fête (26 décembre, 2 janvier) ou des ponts « officieux » comme le lundi 16 août 2021. Les écarts positifs sont surtout des **fériés tombant un week-end** (8 mai et 14 juillet un dimanche, Toussaint 2020 un dimanche) : le modèle additif retire à la fois l'effet dimanche et l'effet férié, alors qu'un férié n'ajoute presque rien à un dimanche. Une indicatrice « férié en semaine » corrigerait ce défaut. Ce sont les vrais outliers de la série. Ils sont **conservés** : ce sont des événements réels qu'un opérateur doit savoir prévoir, et non des erreurs de mesure. Les intervalles de prévision gaussiens risquent donc d'être un peu trop étroits ; on mesure leur couverture réelle sur le test.
+
+# Évaluation sur le test (2025-2026)
+
+## Prévision J+1
+
+Les prévisions J+1 sont obtenues **sans réestimer les coefficients** : on applique le modèle estimé sur 2012-2024 à toute la série (`Arima(..., model = fit)`). Le filtre de Kalman fournit alors à chaque date $\hat y_{t \mid t-1}$, en utilisant les observations jusqu'à $t-1$.
+
+```{r prev_j1}
+# Filtrage sur toute la période avec les coefficients estimés sur 2012-2024 (pas de réestimation)
+arimax_full <- Arima(f$consommation, xreg = X_all, model = fit_arimax)
+arimax_i1_full <- Arima(f$consommation, xreg = X_all, model = fit_arimax_i1)
+sarima_full <- Arima(ts(f$consommation, frequency = 7), model = fit_sarima)
+sarima_f_full <- Arima(ts(f$consommation, frequency = 7), xreg = F_all, model = fit_sarima_f)
+j1 <- data.frame(date = f$date[te], obs = obs,
+  `RTE J-1` = f$prevision_j1[te],
+  `Naïf saisonnier` = f$consommation[which(te) - 7],
+  SARIMA = as.numeric(fitted(sarima_full))[te],
+  `SARIMA + Fourier` = as.numeric(fitted(sarima_f_full))[te],
+  ARIMAX = as.numeric(fitted(arimax_full))[te],
+  `ARIMAX I(1)` = as.numeric(fitted(arimax_i1_full))[te],
+  GBM = predict(fit_gbm_j1, D_j1[te, ], n.trees = 3000), check.names = FALSE)
+j1$Combinaison <- (j1$ARIMAX + j1$GBM) / 2
+tab_j1 <- do.call(rbind, lapply(names(j1)[-(1:2)], function(n) metriques(j1[[n]], j1$obs, n)))
+tab_j1 %>% arrange(`MAPE (%)`)
+```
+
+## Prévision long horizon (688 jours d'un coup, température réalisée)
+
+```{r prev_long}
+long <- data.frame(date = f$date[te], obs = obs,
+  `Naïf saisonnier` = rep(tail(f$consommation[tr], 7), length.out = h),
+  SARIMA = as.numeric(forecast(fit_sarima, h = h)$mean),
+  `SARIMA + Fourier` = as.numeric(forecast(fit_sarima_f, xreg = F_all[te, ])$mean),
+  `MSTL-ETS` = as.numeric(fit_mstl$mean),
+  ARIMAX = as.numeric(forecast(fit_arimax, xreg = X_all[te, ])$mean),
+  `ARIMAX I(1)` = as.numeric(forecast(fit_arimax_i1, xreg = X_all[te, ])$mean),
+  GBM = predict(fit_gbm, D_long[te, ], n.trees = 3000), check.names = FALSE)
+long$Combinaison <- (long$ARIMAX + long$GBM) / 2
+tab_long <- do.call(rbind, lapply(names(long)[-(1:2)], function(n) metriques(long[[n]], long$obs, n)))
+tab_long %>% arrange(`MAPE (%)`)
+mp <- function(tab, m, col = "MAPE (%)") tab[[col]][tab$Modèle == m]
+best_j1 <- tab_j1$Modèle[which.min(tab_j1$`MAPE (%)`)]
+best_long <- tab_long$Modèle[which.min(tab_long$`MAPE (%)`)]
+```
+
+```{r graph_metriques, fig.height=3.8}
+bind_rows(tab_j1 %>% mutate(Horizon = "J+1"), tab_long %>% mutate(Horizon = "Long horizon (688 j)")) %>%
+  filter(`MAPE (%)` < 15) %>%
+  mutate(ordre = reorder(paste(Modèle, Horizon, sep = "__"), -`MAPE (%)`)) %>%
+  ggplot(aes(ordre, `MAPE (%)`, fill = Modèle)) +
+  geom_col(width = 0.6, show.legend = FALSE) +
+  geom_text(aes(label = sprintf("%.2f", `MAPE (%)`)), hjust = -0.15, size = 3.2, colour = "#191919") +
+  facet_wrap(~ Horizon, scales = "free_y") + coord_flip() +
+  scale_fill_manual(values = pal) + scale_x_discrete(labels = function(x) sub("__.*", "", x)) +
+  expand_limits(y = 15.5) +
+  labs(title = "MAPE sur le test 2025-2026 (plus bas = meilleur)",
+       subtitle = "Modèles dont la MAPE dépasse 15 % non affichés", x = NULL, y = "MAPE (%)")
+```
+
+**Résultats.**
+
+* **Retirer la saisonnalité annuelle est indispensable, et la température l'est aussi.** À long horizon, on suit la progression étape par étape :
+    * SARIMA, hebdomadaire seule : MAPE `r mp(tab_long,"SARIMA")` %. Le modèle « oublie » l'hiver en quelques semaines ;
+    * en ajoutant les Fourier annuels (SARIMA + Fourier) : `r mp(tab_long,"SARIMA + Fourier")` % ;
+    * en ajoutant la température et le calendrier (ARIMAX) : `r mp(tab_long,"ARIMAX")` % ; GBM : `r mp(tab_long,"GBM")` %.
+
+  Le passage de `r mp(tab_long,"SARIMA")` % à `r mp(tab_long,"SARIMA + Fourier")` % mesure l'apport du traitement de la **saison annuelle** : c'est le point soulevé plus haut. L'erreur restante de M2 est presque entièrement **météorologique** : le modèle prévoit un hiver normal, alors que l'hiver réel est plus ou moins froid. Le MSTL-ETS (`r mp(tab_long,"MSTL-ETS")` %) traite lui aussi les deux saisons, mais avec un niveau figé et des profils saisonniers bruités ; il fait moins bien que M2. En J+1, l'apport des Fourier est nul (SARIMA `r mp(tab_j1,"SARIMA")` % contre `r mp(tab_j1,"SARIMA + Fourier")` %), car l'observation de la veille contient déjà le niveau saisonnier.
+* **À long horizon, le meilleur modèle est le `r best_long`** (MAPE `r mp(tab_long,best_long)` %, RMSE `r round(mp(tab_long,best_long,"RMSE (MW)")/1000,2)` GW). Il capte les non-linéarités et interactions température × calendrier mieux que la régression paramétrique (ARIMAX : `r mp(tab_long,"ARIMAX")` %). **Tous les modèles exogènes sous-estiment 2025-2026 d'environ `r abs(mp(tab_long,"GBM","Biais (%)"))` %.** Ce biais commun vient des données et non d'un modèle particulier : à température égale, la consommation s'est **redressée après la crise de 2022**. La moyenne passe de 50,1 GW en 2024 à 50,7 GW en 2025, alors que 2025 est plus douce. La « marche » de sobriété estimée sur 2022-2024 surestime donc la baisse. La variante **ARIMAX I(1)** est la pire des modèles exogènes (`r mp(tab_long,"ARIMAX I(1)")` %) : sa marche aléatoire prolonge indéfiniment l'écart observé fin 2024.
+* **En J+1, la combinaison ARIMAX + GBM est la meilleure** (MAPE `r mp(tab_j1,"Combinaison")` %, RMSE `r round(mp(tab_j1,"Combinaison","RMSE (MW)")/1000,2)` GW), devant l'ARIMAX seul (`r mp(tab_j1,"ARIMAX")` %) et le GBM (`r mp(tab_j1,"GBM")` %). Ici la composante autorégressive **corrige au jour le jour** le biais de niveau, et le biais disparaît presque (`r mp(tab_j1,"ARIMAX","Biais (%)")` % pour l'ARIMAX). Tous font mieux que la prévision publiée par RTE sur la période (`r mp(tab_j1,"RTE J-1")` %, biais `r mp(tab_j1,"RTE J-1","Biais (%)")` %), **sous la réserve « température oracle »** exposée plus haut.
+* Le naïf saisonnier (`r mp(tab_j1,"Naïf saisonnier")` %) donne l'ordre de grandeur du gain apporté par la modélisation : **l'erreur est divisée par `r round(mp(tab_j1,"Naïf saisonnier")/mp(tab_j1,"Combinaison"))`**.
+
+## Visualisation des prévisions
+
+```{r graph_test, fig.height=4.5}
+long %>% select(date, Observé = obs, GBM, ARIMAX) %>%
+  pivot_longer(-date, names_to = "série", values_to = "v") %>%
+  mutate(série = factor(série, levels = c("Observé", "ARIMAX", "GBM"))) %>%
+  ggplot(aes(date, gw(v), colour = série, linewidth = série)) + geom_line() +
+  scale_colour_manual(values = pal, name = NULL) +
+  scale_linewidth_manual(values = c(0.5, 0.35, 0.35), guide = "none") +
+  labs(title = "Test 2025-2026 : prévisions long horizon (sans retards) vs observé",
+       x = NULL, y = "GW")
+```
+
+```{r graph_zoom, fig.height=4.5}
+j1 %>% filter(date >= as.Date("2025-12-01"), date <= as.Date("2026-02-28")) %>%
+  select(date, Observé = obs, `RTE J-1`, ARIMAX, GBM) %>%
+  pivot_longer(-date, names_to = "série", values_to = "v") %>%
+  mutate(série = factor(série, levels = c("Observé", "RTE J-1", "ARIMAX", "GBM"))) %>%
+  ggplot(aes(date, gw(v), colour = série)) + geom_line(linewidth = 0.5) +
+  geom_point(data = ~ filter(.x, série == "Observé"), size = 0.9) +
+  scale_colour_manual(values = pal, name = NULL) +
+  labs(title = "Zoom hiver 2025-2026 : prévisions J+1", x = NULL, y = "GW")
+```
+
+## Où les modèles se trompent-ils ?
+
+```{r erreurs_mois, fig.height=4}
+j1 %>% mutate(mois = floor_date(date, "month")) %>%
+  select(mois, obs, `RTE J-1`, ARIMAX, GBM) %>%
+  pivot_longer(c(`RTE J-1`, ARIMAX, GBM), names_to = "Modèle", values_to = "p") %>%
+  group_by(mois, Modèle) %>% summarise(MAPE = 100 * mean(abs(p - obs) / obs), .groups = "drop") %>%
+  ggplot(aes(mois, MAPE, colour = Modèle)) + geom_line(linewidth = 0.7) + geom_point(size = 2) +
+  scale_colour_manual(values = pal, name = NULL) + scale_x_date(date_labels = "%b %y") +
+  labs(title = "MAPE mensuelle des prévisions J+1", x = NULL, y = "MAPE (%)")
+```
+
+```{r erreurs_type}
+j1 %>% left_join(f %>% select(date, ferie, pont, noel, we, temp_moy), by = "date") %>%
+  mutate(Type = case_when(ferie | pont | noel ~ "Férié / pont / Noël",
+                          we == 1 ~ "Week-end", temp_moy < 5 ~ "Jour ouvré froid (< 5 °C)",
+                          TRUE ~ "Jour ouvré normal")) %>%
+  group_by(Type) %>%
+  summarise(Jours = n(), across(c(`RTE J-1`, ARIMAX, GBM), ~ round(100 * mean(abs(.x - obs) / obs), 2)))
+```
+
+Les erreurs de nos modèles restent assez **stables d'un mois à l'autre**, sans dégradation hivernale nette. En revanche, elles sont nettement plus fortes sur les **jours fériés, ponts et la période de Noël**, peu nombreux dans l'apprentissage (environ 11 fériés par an). La prévision RTE a ses pics d'erreur au **printemps** (avril-mai 2025 et 2026), période des ponts de mai, ce qui confirme que le calendrier est la principale difficulté. C'est aussi la piste d'amélioration principale : effets spécifiques à chaque férié, variables « veille de férié », vacances scolaires par zone.
+
+## Fiabilité des intervalles de prévision (ARIMAX J+1)
+
+Sous l'hypothèse de normalité de $\varepsilon_t$, l'intervalle de prévision J+1 de niveau $1-a$ s'écrit directement en MW :
+
+$$
+\text{IC}_t = \left[ \hat C_{t \mid t-1} - z_{1-a/2}\,\hat\sigma,\ \hat C_{t \mid t-1} + z_{1-a/2}\,\hat\sigma \right],
+\qquad \text{couverture} = \frac1n \sum_t \mathbb 1\{ C_t \in \text{IC}_t \} .
+$$
+
+À l'horizon $h$, la variance devient $\hat\sigma_h^2 = \hat\sigma^2 \sum_{j=0}^{h-1} \psi_j^2$, où les $\psi_j$ sont les coefficients de la forme MA($\infty$) des erreurs : $u_t = \sum_{j \ge 0} \psi_j \varepsilon_{t-j}$. L'intervalle s'élargit donc avec l'horizon.
+
+```{r couverture}
+sig <- sqrt(fit_arimax$sigma2); mu <- as.numeric(fitted(arimax_full))[te]
+data.frame(Niveau = c("80 %", "95 %"),
+  `Couverture observée` = percent(c(mean(abs(obs - mu) < qnorm(0.90) * sig),
+                                    mean(abs(obs - mu) < qnorm(0.975) * sig)), 0.1),
+  `Demi-largeur (MW)` = round(c(qnorm(0.90), qnorm(0.975)) * sig),
+  check.names = FALSE)
+hiv_te <- month(f$date[te]) %in% c(11, 12, 1, 2, 3)
+couv95 <- function(k) percent(mean((abs(obs - mu) < qnorm(0.975) * sig)[k]), 0.1, decimal.mark = ",", suffix = " %")
+data.frame(Période = c("Hiver (nov.-mars)", "Avril-octobre"),
+           `Couverture 95 %` = c(couv95(hiv_te), couv95(!hiv_te)), check.names = FALSE)
+```
+
+Sur l'ensemble du test, les intervalles gaussiens J+1 sont **bien calibrés** : la couverture observée est proche du niveau nominal, voire légèrement supérieure. Un intervalle à 95 % représente ±`r round(qnorm(0.975)*sig/1000, 1)` GW. Mais en niveau, cette largeur est **la même toute l'année**, alors que les erreurs sont plus fortes en hiver. L'intervalle à 95 % ne couvre que `r couv95(hiv_te)` des jours d'hiver, contre `r couv95(!hiv_te)` le reste de l'année : il est un peu trop étroit en hiver et trop large en été. C'est le coût de la série brute signalé à la section 5.1, et c'est en hiver que la marge compte le plus. À long horizon, l'intervalle ARIMAX ne tient pas non plus compte du biais de niveau mis en évidence plus haut. Pour un usage opérationnel, il faut donc **recalibrer les intervalles par saison** sur les erreurs récentes (quantiles empiriques, prévision conforme).
+
+# Prévision future (24/11 → 31/12/2026)
+
+La température future n'est pas connue. On produit donc des prévisions **par scénario** : températures **normales**, hiver **froid** (normales −3 °C) et hiver **doux** (normales +3 °C). En exploitation réelle, ces scénarios seraient remplacés par les prévisions de Météo-France (ensembles). Les modèles retenus (coefficients estimés sur 2012-2024) sont **filtrés jusqu'au 23/11/2026**, avec les normales pour les 4 derniers jours sans température.
+
+Les températures de scénario sont construites à partir des normales :
+
+$$
+T^{(\delta)}_t = \bar T_{d(t)} + \delta, \qquad \bar T_d = \frac{1}{14} \sum_{a=2012}^{2025} T_{a,d}, \qquad \delta \in \{-3, 0, +3\} \text{ °C},
+$$
+
+où $d(t)$ est le jour de l'année et $\bar T_d$ est en plus lissé par une moyenne mobile centrée sur 15 jours. Les degrés-jours et la température lissée sont recalculés à partir de $T^{(\delta)}_t$.
+
+```{r futur}
+futur_dates <- seq(as.Date("2026-11-24"), as.Date("2026-12-31"), by = "day")
+scenario <- function(delta) {
+  fut <- data.frame(date = futur_dates, consommation = NA_real_, prevision_j1 = NA_real_,
+                    n_heures = 24, ferie = futur_dates == as.Date("2026-12-25"),
+                    doy = pmin(yday(futur_dates), 365), temp_imputee = TRUE) %>%
+    left_join(normales, by = "doy") %>%
+    mutate(across(c(temp_moy, temp_min, temp_max), ~ .x + delta))
+  ff <- add_features(bind_rows(data %>% select(names(fut)), fut), alpha_opt, s_opt)
+  X <- make_xreg(ff); idx <- ff$date %in% futur_dates
+  m <- Arima(ff$consommation[!idx], xreg = X[!idx, ], model = fit_arimax)
+  fc <- forecast(m, xreg = X[idx, ], level = c(80, 95))
+  g <- predict(fit_gbm, gbm_df(ff, X)[idx, ], n.trees = 3000)
+  data.frame(date = futur_dates, temp = ff$temp_moy[idx],
+             ARIMAX = as.numeric(fc$mean), GBM = g,
+             lo95 = as.numeric(fc$lower[, 2]), hi95 = as.numeric(fc$upper[, 2]),
+             lo80 = as.numeric(fc$lower[, 1]), hi80 = as.numeric(fc$upper[, 1])) %>%
+    mutate(Combinaison = (ARIMAX + GBM) / 2)
+}
+sc <- bind_rows(scenario(0) %>% mutate(Scénario = "Normales"),
+                scenario(-3) %>% mutate(Scénario = "Froid (−3 °C)"),
+                scenario(+3) %>% mutate(Scénario = "Doux (+3 °C)"))
+```
+
+```{r graph_futur, fig.height=4.8}
+hist_recent <- data %>% filter(date >= as.Date("2026-10-01"))
+norm <- sc %>% filter(Scénario == "Normales")
+ggplot() +
+  geom_ribbon(data = norm, aes(date, ymin = gw(lo95), ymax = gw(hi95)), fill = "#cce3fd") +
+  geom_ribbon(data = norm, aes(date, ymin = gw(lo80), ymax = gw(hi80)), fill = "#84b9f3") +
+  geom_line(data = hist_recent, aes(date, gw(consommation)), colour = "#191919", linewidth = 0.5) +
+  geom_line(data = sc, aes(date, gw(Combinaison), linetype = Scénario), colour = "#1b64be", linewidth = 0.6) +
+  scale_linetype_manual(values = c("Normales" = "solid", "Froid (−3 °C)" = "dashed", "Doux (+3 °C)" = "dotted"), name = NULL) +
+  labs(title = "Prévision de la consommation jusqu'au 31/12/2026",
+       subtitle = "Combinaison ARIMAX + GBM par scénario de température ; bandes : intervalles ARIMAX 80 % et 95 % (scénario normal)",
+       x = NULL, y = "GW")
+```
+
+# Aide à la décision
+
+```{r decision}
+sc %>% group_by(Scénario) %>%
+  summarise(`Conso moyenne (GW)` = round(mean(Combinaison) / 1000, 1),
+            `Pic journalier (GW)` = round(max(Combinaison) / 1000, 1),
+            `Date du pic` = paste(jours[wday(date[which.max(Combinaison)], week_start = 1)], format(date[which.max(Combinaison)], "%d/%m")),
+            `Énergie sur la période (TWh)` = round(sum(Combinaison) * 24 / 1e6, 2),
+            `Borne haute 95 % du pic ARIMAX (GW)` = round(max(hi95) / 1000, 1)) %>%
+  arrange(desc(`Conso moyenne (GW)`))
+```
+
+```{r sensibilite}
+sens <- (mean(sc$Combinaison[sc$Scénario == "Froid (−3 °C)"]) -
+         mean(sc$Combinaison[sc$Scénario == "Normales"])) / 3
+cat("Sensibilité moyenne en décembre :", round(sens), "MW par °C de moins\n")
+```
+
+La sensibilité au froid se mesure par la différence entre scénarios :
+
+$$
+\text{Sensibilité} = \frac{1}{3} \left( \overline{\hat C}^{(-3)} - \overline{\hat C}^{(0)} \right) \quad \text{(MW par °C)},
+$$
+
+où $\overline{\hat C}^{(\delta)}$ est la consommation moyenne prévue sur la période dans le scénario $\delta$.
+
+**Comment utiliser ces prévisions** (étape 9 de l'énoncé) :
+
+1. **Programmation de la production (J-1 à J-7).** La prévision centrale fixe le volume à produire ou à acheter. La **borne haute à 95 %** dimensionne les **réserves** à mobiliser (hydraulique de lac, thermique de pointe, imports, effacements). Au-delà de quelques jours, il faut ajouter une marge pour le biais de niveau observé en 2025-2026 (environ `r abs(round(mp(tab_long,"GBM","Biais (%)"), 1))` à `r abs(round(mp(tab_long,"ARIMAX","Biais (%)"), 1))` %), et élargir l'intervalle en hiver.
+2. **Risque météo.** En décembre, **chaque degré en dessous des normales coûte environ `r round(sens/1000, 1)` GW** de consommation moyenne journalière. Une vague de froid de −3 °C fait passer le pic de la période d'environ `r round(max(norm$Combinaison)/1000)` à `r round(max(sc$Combinaison[sc$Scénario == "Froid (−3 °C)"])/1000)` GW. C'est l'information clé pour anticiper les tensions sur le système (alertes EcoWatt, appels à la modération).
+3. **Calendrier.** La semaine de Noël et les week-ends sont des creux prévisibles, propices aux **maintenances** des moyens de production et des réseaux. Les jours ouvrés froids de mi-décembre concentrent le risque de pointe.
+4. **Arbitrage des modèles.** En exploitation J+1, utiliser la **combinaison ARIMAX + GBM**. Pour des scénarios à plusieurs semaines ou mois (achats à terme, plans d'arrêt), utiliser le **GBM**, le plus précis à long horizon, réestimé sur les données les plus récentes pour absorber le rebond post-crise.
+
+# Suivi continu et mise à jour
+
+```{r suivi, fig.height=4.2}
+suivi <- j1 %>% arrange(date) %>%
+  mutate(err_rel = (ARIMAX - obs) / obs,
+         mape28 = 100 * as.numeric(stats::filter(abs(err_rel), rep(1/28, 28), sides = 1)),
+         cusum = 100 * cumsum(err_rel) / seq_along(err_rel))
+seuil_alerte <- 1.5 * 100 * mean(abs(fitted(fit_arimax)[d_valid[tr]] - f$consommation[d_valid]) /
+                                 f$consommation[d_valid])
+p1 <- ggplot(suivi, aes(date, mape28)) + geom_line(colour = "#257de0", linewidth = 0.6) +
+  geom_hline(yintercept = seuil_alerte, linetype = "dashed", colour = "#dc3c3d") +
+  annotate("text", x = min(suivi$date) + 40, y = seuil_alerte + 0.15, label = "seuil d'alerte", size = 3, colour = "#666666") +
+  labs(title = "MAPE glissante 28 jours (ARIMAX J+1)", x = NULL, y = "%")
+p2 <- ggplot(suivi, aes(date, cusum)) + geom_line(colour = "#257de0", linewidth = 0.6) +
+  geom_hline(yintercept = 0, colour = "#666666") +
+  labs(title = "Biais cumulé moyen (dérive)", x = NULL, y = "%")
+p1 + p2
+```
+
+```{r suivi_txt, include=FALSE}
+alerte <- suivi %>% filter(!is.na(mape28), mape28 > seuil_alerte)
+mois_alerte <- unique(format(alerte$date, "%m/%Y"))
+```
+
+Sur le test, la MAPE glissante dépasse le seuil d'alerte (`r round(seuil_alerte, 2)` %) pendant `r nrow(alerte)` jours (mois concernés : `r if (length(mois_alerte)) paste(mois_alerte, collapse = ", ") else "aucun"`). Le biais cumulé J+1 reste proche de zéro (`r round(tail(suivi$cusum, 1), 2)` % en fin de période) : la composante ARIMA absorbe bien la dérive de niveau au jour le jour, alors que cette dérive était visible à long horizon. Le suivi doit donc porter **sur les deux horizons**.
+
+Les deux indicateurs tracés sont :
+
+$$
+\text{MAPE}^{(28)}_t = \frac{100}{28} \sum_{j=0}^{27} \frac{|C_{t-j} - \hat C_{t-j}|}{C_{t-j}},
+\qquad
+\text{Biais}_t = \frac{100}{t - t_0 + 1} \sum_{j=t_0}^{t} \frac{\hat C_j - C_j}{C_j},
+$$
+
+avec $t_0$ = 01/01/2025. Une **alerte** est levée quand $\text{MAPE}^{(28)}_t > 1{,}5 \times \text{MAPE}_{\text{réf}}$, où $\text{MAPE}_{\text{réf}}$ est l'erreur J+1 de l'ARIMAX sur 2024.
+
+Le suivi (étape 10) repose sur trois éléments :
+
+* **Indicateurs de suivi** recalculés chaque jour dès que la consommation réalisée est publiée : MAPE glissante sur 28 jours, comparée à un **seuil d'alerte** égal à 1,5 fois l'erreur de validation, et **biais cumulé**, pour détecter une dérive de niveau comme la reprise de consommation après la crise de 2022.
+* **Règle de réestimation** : mise à jour quotidienne de l'état ARIMA, sans coût, via `Arima(..., model = fit)`. Réestimation complète des coefficients et du GBM **chaque mois** et **immédiatement** en cas de franchissement du seuil ou de rupture identifiée (nouvelle crise, changement tarifaire, électrification des usages).
+* **Pipeline** : récupération des données (API éCO2mix de RTE pour la consommation, Météo-France pour les températures observées et prévues), calcul des variables, prévision et archivage pour comparer aux réalisations. La fonction ci-dessous en est le cœur.
+
+```{r pipeline, eval=FALSE}
+mettre_a_jour <- function(nouvelles_donnees, fit_arimax, fit_gbm, meteo_prevue) {
+  data <- bind_rows(data, nouvelles_donnees) %>% distinct(date, .keep_all = TRUE)
+  ff <- add_features(data, alpha_opt, s_opt); X <- make_xreg(ff)
+  etat <- Arima(ff$consommation, xreg = X, model = fit_arimax)  # mise à jour sans réestimation
+  # ... construire X_futur à partir de meteo_prevue, puis :
+  # forecast(etat, xreg = X_futur, level = c(80, 95)); predict(fit_gbm, ...)
+}
+```
+
+# Conclusion
+
+* La consommation électrique française est dominée par **trois facteurs** : la **température** (environ 2 GW par °C sous `r seuil` °C, avec inertie thermique), le **calendrier** (samedi `r eff("jour6")` MW, dimanche `r eff("jour7")` MW, férié `r eff("ferie")` MW) et des **ruptures structurelles** (confinement de 2020 : `r eff("covid1")` MW ; sobriété depuis 2022 : `r eff("sobriete")` MW, en partie résorbée en 2025-2026).
+* Les deux saisonnalités se retirent avec **des outils différents** : $\Delta_7$ ou des indicatrices pour l'hebdomadaire, une régression (Fourier, température) pour l'annuelle. À long horizon, l'erreur passe de `r mp(tab_long,"SARIMA")` % (hebdomadaire seule) à `r mp(tab_long,"SARIMA + Fourier")` % (+ Fourier annuels), puis à `r mp(tab_long,"GBM")` % avec la température. **Les variables exogènes sont indispensables.**
+* **Meilleurs modèles sur le test 2025-2026** : la **combinaison ARIMAX + GBM** en J+1 (MAPE `r mp(tab_j1,"Combinaison")` %, RMSE `r round(mp(tab_j1,"Combinaison","RMSE (MW)")/1000,2)` GW, contre `r mp(tab_j1,"RTE J-1")` % pour RTE) et le **GBM** à long horizon (MAPE `r mp(tab_long,"GBM")` %). Le choix de la structure des erreurs compte : imposer des erreurs stationnaires (d = 0) coûte un peu en J+1 (`r mp(tab_j1,"ARIMAX")` % contre `r mp(tab_j1,"ARIMAX I(1)")` %) mais évite la dérive à long horizon (`r mp(tab_long,"ARIMAX")` % contre `r mp(tab_long,"ARIMAX I(1)")` %).
+* Modéliser la **série brute** plutôt que le log rend les coefficients lisibles en MW. Le coût est faible en précision, mais les intervalles de prévision doivent être recalibrés par saison.
+* **Limites et prolongements** :
+    * prévisions météo réelles au lieu des températures observées, pour une comparaison équitable avec RTE ;
+    * effets fériés plus fins (férié en semaine ou le week-end, veilles de fête) et vacances scolaires ;
+    * modélisation plus souple des ruptures (tendance locale, réestimation sur fenêtre glissante) pour absorber des évolutions comme le rebond de 2025 ;
+    * intervalles recalibrés par prévision conforme ;
+    * réseau **LSTM**. Il a été écarté ici : avec environ 5 000 observations journalières, un réseau récurrent n'apporte en général pas de gain sur un GBM bien spécifié, pour un coût de réglage bien supérieur. Il deviendrait pertinent sur des données **horaires** ou demi-horaires (≈ 130 000 points).
+
+```{r session, cache=FALSE}
+sessionInfo()$R.version$version.string
+```
