@@ -1,0 +1,616 @@
+---
+title: "TS_Mayté"
+format: html
+author: Mayténa Labinsky
+editor: 
+  markdown: 
+    wrap: 72
+---
+
+# Projet : Séries temporelles avancées
+
+## I Data Preprocessing
+
+### Import Package
+
+```{r}
+library(data.table)
+library(forecast)
+library(ggplot2)
+
+```
+```{r}
+if (!requireNamespace("xgboost", quietly = TRUE)) install.packages("xgboost")
+library(xgboost)
+```
+
+### Import base de données
+
+Exécuter chargement_donnees.Rmd en ayant upload 00_theme.R dans un
+dossier nommé R
+
+```{r import-donnees}
+# Chargement direct de la base journalière sauvegardée
+conso_journaliere <- fread("data/raw/conso_journaliere.csv", 
+                    colClasses = list(Date = "date", character = "ferie"))
+
+# Reconversion de la colonne ferie en booléen (TRUE/FALSE)
+conso_journaliere[, ferie := ferie == "True"]
+```
+
+Dictionnaire des variables
+
+date : jour local (format Date) consommation : puissance moyenne
+journalière (MW) energie_GWh : énergie totale consommée sur la journée
+(GWh) prevision_j1 : moyenne de la prévision J-1 de RTE (MW) temp_moy,
+temp_min, temp_max : température nationale pondérée (°C) n_heures :
+nombre d'heures observées (toujours $\ge 22$) ferie : indicateur logique
+de jour férié (TRUE / FALSE)
+
+Contrôle des valeurs manquantes et de la continuité des dates
+
+```{r valeurs-manquantes}
+colSums(is.na(conso_journaliere))
+jours_manquants <- as.numeric(diff(conso_journaliere$date))
+table(jours_manquants) # Doit afficher uniquement "1" (aucun jour sauté)
+```
+
+Il y a 4 valeurs manquantes pour les températures moyennes, minimal et
+maximal.
+
+Les 5 445 intervalles consécutifs entre les 5 446 lignes sont tous
+strictement égaux à 1 jour. Aucun jour n'a été sauté donc la conversion
+en objet série temporelle ts est donc totalement valide sans décalage
+temporel.
+
+```{r valeurs-manquantes-2}
+# Afficher uniquement les lignes où  il y a des valeurs manquantes
+conso_journaliere[is.na(temp_moy), .(date, consommation, temp_moy, n_heures)]
+conso_journaliere[is.na(temp_min), .(date, consommation, temp_moy, n_heures)]
+conso_journaliere[is.na(temp_max), .(date, consommation, temp_moy, n_heures)]
+```
+
+Les valeurs manquantes sont les derniers jours : pas de problème
+
+Création de l'objet ts (en précisant l'année de départ : 2012)
+
+```{r objet-ts}
+conso_ts <- ts(conso_journaliere$consommation, start = c(2012, 1), frequency = 365.25)
+```
+
+Visualisation de la série (cf atelier 2)
+
+```{r visualisation-ts}
+plot.ts(conso_ts, 
+        main = "Consommation électrique journalière en France (2012 - 2026)",
+        xlab = "Année", 
+        ylab = "Puissance moyenne (MW)",
+        col = "steelblue")
+grid()
+```
+
+On remarque visuellement une saisonnalité annuelle
+
+Zoom sur une année complète (ex: 2023) pour observer les cycles
+hebdomadaires
+
+```{r zoom-2023}
+conso_2023 <- window(conso_ts, start = c(2023, 1), end = c(2023, 365))
+plot.ts(conso_2023,
+        main = "Zoom sur l'année 2023 (cycles hebdomadaires et effet hiver/été)",
+        xlab = "Temps (2023)",
+        ylab = "Puissance moyenne (MW)",
+        col = "darkred")
+grid()
+```
+
+On remarque visuellement une saisonnalité hebdomadaire
+
+## II Analyse exploratoire
+
+### Décomposition : tendance et double saisonnalité
+
+Création d'une série multi-saisonnière (7 jours et 365.25 jours)
+
+```{r decomposition}
+# Décomposition additive classique (fidèle à l'Atelier 2, Ex. 2 Q.4)
+# Note : frequency = 365.25 extrait la tendance annuelle et le cycle saisonnier annuel (365j)
+decomp <- decompose(conso_ts, type = "additive")
+
+# Visualisation globale de la décomposition (Observed, Trend, Seasonal, Random)
+plot(decomp, xlab = "Année", col = "black")
+```
+
+Série brute (Data) : Présente une forte cyclicité annuelle régulière
+(pics hivernaux autour de 80 000–90 000 MW et creux estivaux autour de
+40 000 MW) ainsi que des oscillations rapides à haute fréquence.
+
+Tendance (Trend) : Légèrement décroissante sur l'ensemble de la période,
+passant d'environ 55 500 MW en 2012-2013 à environ 50 000–51 000 MW
+après 2022 (avec un creux notable en 2020 lié aux confinements et en
+2022-2023 lié à la sobriété énergétique).
+
+Saisonnalités (Season7 et Season365.25) : La saisonnalité annuelle
+(Season365.25) domine largement en amplitude (de $-10\,000$ à $+20\,000$
+MW), tandis que la saisonnalité hebdomadaire (Season7) oscille entre
+$-5\,000$ et $+4\,000$ MW.
+
+Résidus (Remainder) : Centrés autour de $0$ mais présentent des pics de
+volatilité (hétéroscédasticité conditionnelle lors des vagues de froid
+hivernales), ce qui rejoint la problématique des bruits faibles vue dans
+les ateliers 2 et 3
+
+### Tendances
+
+```{r trend}
+# Extraction de la tendance issue de decompose()
+tendance <- decomp$trend
+
+plot.ts(tendance,
+        main = "Évolution de la tendance de consommation électrique et événements majeurs",
+        xlab = "Année",
+        ylab = "Tendance de puissance (MW)",
+        col = "darkblue",
+        lwd = 2,
+        ylim = c(49000, 57500))
+grid()
+
+# Dates des événements en temps décimal (pour correspondre à l'axe de ts)
+t_covid <- 2020 + 76/365.25      # 17 mars 2020 : 1er confinement
+t_sobriete <- 2022 + 279/365.25  # 6 octobre 2022 : Plan de sobriété / crise énergétique
+
+# Ajout des barres verticales
+abline(v = c(t_covid, t_sobriete), col = c("firebrick", "darkorange3"), lty = 2, lwd = 2)
+
+# Ajout des étiquettes explicatives sur le graphique
+text(x = t_covid, y = 56800, labels = "1er confinement\n(Mars 2020)", 
+     col = "firebrick", pos = 2, cex = 0.85, font = 2)
+text(x = t_sobriete, y = 55500, labels = "Crise énergétique &\nsobriété (Oct. 2022)", 
+     col = "darkorange3", pos = 4, cex = 0.85, font = 2)
+```
+
+### Saisonnalités
+
+```{r saisonnalite}
+# Création de variables calendaires temporaires (indépendantes de la langue du système)
+# data.table::wday() renvoie 1 = Dimanche, 2 = Lundi, ..., 7 = Samedi
+jours_fr <- c("Dimanche", "Lundi", "Mardi", "Mercredi", "Jeudi", "Vendredi", "Samedi")
+
+conso_journaliere[, `:=`(
+  mois = factor(month(date), levels = 1:12, labels = month.abb),
+  jour_sem = factor(jours_fr[wday(date)], 
+                    levels = c("Lundi", "Mardi", "Mercredi", "Jeudi", "Vendredi", "Samedi", "Dimanche"))
+)]
+
+# Saisonnalité annuelle (par mois)
+ggplot(conso_journaliere, aes(x = mois, y = consommation)) +
+  geom_boxplot(fill = "steelblue", alpha = 0.7) +
+  labs(title = "Saisonnalité annuelle de la consommation", 
+       x = "Mois", y = "Puissance moyenne (MW)") +
+  theme_minimal()
+
+# Saisonnalité hebdomadaire (par jour de la semaine)
+ggplot(conso_journaliere, aes(x = jour_sem, y = consommation)) +
+  geom_boxplot(fill = "darkorange", alpha = 0.7) +
+  labs(title = "Saisonnalité hebdomadaire de la consommation", 
+       x = "Jour de la semaine", y = "Puissance moyenne (MW)") +
+  theme_minimal()
+
+# Effet thermosensible (Consommation vs Température moyenne)
+ggplot(conso_journaliere[!is.na(temp_moy)], aes(x = temp_moy, y = consommation)) +
+  geom_point(alpha = 0.15, color = "darkblue") +
+  geom_smooth(method = "loess", color = "red") +
+  labs(title = "Effet thermosensible : Consommation vs Température moyenne",
+       x = "Température nationale (°C)", y = "Puissance moyenne (MW)") +
+  theme_minimal()
+```
+
+```{r acf-pacf}
+#| fig-width: 10
+#| fig-height: 7
+
+# Calcul préalable de la série doublement différenciée (lag 365 puis lag 7)
+conso_diff <- diff(diff(conso_journaliere$consommation, lag = 365), lag = 7)
+
+par(mfrow = c(2, 2), mar = c(4, 4, 3, 1))
+
+# Série brute (non stationnaire)
+acf(conso_journaliere$consommation, lag.max = 60, main = "ACF - Série brute")
+pacf(conso_journaliere$consommation, lag.max = 60, main = "PACF - Série brute")
+
+# Série différenciée (stationnarisée)
+acf(conso_diff, lag.max = 60, main = "ACF - Différenciée (lag 365 et 7)")
+pacf(conso_diff, lag.max = 60, main = "PACF - Différenciée (lag 365 et 7)")
+
+par(mfrow = c(1, 1))
+```
+
+Série brute : L'ACF décroît très lentement tout en restant largement
+au-dessus de la bande de confiance bleue, avec des ondulations marquées
+tous les 7 lags (pics aux retards 7, 14, 21, 28...). La PACF montre un
+pic proche de $1$ au lag 1 et un pic négatif marqué autour du lag 8.
+Cela confirme la non-stationnarité et la double saisonnalité.
+
+Série différenciée (lags 365 et 7) : La tendance et les saisonnalités
+sont éliminées ; l'ACF retombe rapidement vers $0$. On observe des
+valeurs positives décroissantes aux lags 1 à 4, puis des valeurs
+négatives significatives autour des lags 7 à 14 (effet classique de
+sur-différenciation saisonnière à retard 7, appelant un terme moyenne
+mobile saisonnier $SMA(1)_7$ dans un modèle SARIMA).
+
+### Valeurs Aberrantes
+
+```{r}
+# Extraction des résidus issus de decompose() (Atelier 2, Ex. 2)
+conso_journaliere[, residus := as.numeric(decomp$random)]
+
+# Détection par la règle des 3 écarts-types sur les résidus
+mu_r <- mean(conso_journaliere$residus, na.rm = TRUE)
+sd_r <- sd(conso_journaliere$residus, na.rm = TRUE)
+
+seuil_haut <- mu_r + 3 * sd_r
+seuil_bas  <- mu_r - 3 * sd_r
+
+conso_journaliere[, outlier_3sd := abs(residus - mu_r) > 3 * sd_r]
+
+# Affichage des dates détectées comme outliers
+conso_journaliere[outlier_3sd == TRUE, 
+                  .(date, consommation, temp_moy, ferie, residus = round(residus, 1))]
+
+# Représentation graphique : série des résidus + seuils à +- 3 écarts-types + boxplot
+par(mfrow = c(1, 2))
+
+plot.ts(decomp$random,
+        main = "Résidus et seuils à ± 3 écarts-types",
+        xlab = "Année",
+        ylab = "Résidus (MW)",
+        col = "grey40")
+grid()
+abline(h = c(seuil_bas, seuil_haut), col = "red", lty = 2, lwd = 1.5)
+
+# Surligner les points dépassant +- 3 écarts-types
+idx_out <- which(conso_journaliere$outlier_3sd)
+points(time(decomp$random)[idx_out], decomp$random[idx_out], col = "red", pch = 19, cex = 0.8)
+
+# Boxplot des résidus
+boxplot(conso_journaliere$residus,
+        main = "Boxplot des résidus",
+        ylab = "Résidus (MW)",
+        col = "lightblue")
+grid()
+
+par(mfrow = c(1, 1))
+```
+
+```{r outliers-2}
+par(mfrow = c(1, 2))
+
+# Évolution des résidus au carré (clusters d'outliers hivernaux)
+plot.ts(decomp$random^2,
+        main = "Carrés des résidus (volatilité)",
+        xlab = "Année",
+        ylab = "Résidus² (MW²)",
+        col = "darkred")
+grid()
+
+# ACF des résidus au carré (cf. Atelier 2 Ex. 1 Q.4a)
+acf(na.omit(decomp$random^2), lag.max = 40, main = "ACF des résidus au carré")
+
+par(mfrow = c(1, 1))
+```
+
+Interprétation de la détection des outliers et de la volatilité des
+résidus : L'analyse des résidus $R_t$ issus de la décomposition additive
+montre une distribution centrée autour de $0\text{ MW}$ (intervalle
+interquartile d'environ $[-3\,000\,;\,+3\,000]\text{ MW}$), mais
+présentant des queues épaisses avec plusieurs valeurs dépassant le seuil
+de $\pm 3\hat{\sigma}$ ($\approx \pm 14\,000\text{ MW}$). Ces points
+atypiques ne sont pas des erreurs de mesure : les pics positifs
+surviennent par grappes en hiver lors des vagues de froid (ex. février
+2018, début 2022), tandis que les creux négatifs marqués correspondent à
+des hivers très doux ou des périodes de baisse d'activité (ex. hiver
+2022–2023). L'étude des résidus au carré $R_t^2$ et de leur
+corrélogramme (cf. Atelier 2, Ex. 1) met en évidence deux
+caractéristiques majeures : d'une part, la persistance de la
+saisonnalité hebdomadaire (pics tous les 7 retards, non filtrés par la
+décomposition annuelle à 365,25 jours) ; d'autre part, un fort
+regroupement de volatilité (volatility clustering) en hiver, traduit par
+une ACF des carrés largement significative au-delà de la bande de
+confiance. Conformément au cours, les innovations présentent donc des
+dépendances non linéaires (bruit blanc faible), ce qui justifie l'ajout
+de variables explicatives météorologiques et calendaires dans l'étape de
+Feature Engineering.
+
+## III Feature Engineering
+
+### Retrait des dernières valeurs manquantes de température
+
+```{r supp-val-manquantes}
+# Suppression des 4 dernières observations comportant des températures manquantes
+conso_journaliere <- conso_journaliere[!is.na(temp_moy)]
+
+# Vérification qu'il n'y a plus aucun NA et que les dates restent consécutives (écart de 1 jour)
+colSums(is.na(conso_journaliere[, .(temp_moy, temp_min, temp_max)]))
+table(as.numeric(diff(conso_journaliere$date)))
+```
+
+### Création des variables météorologiques, calendaires et de ruptures
+
+```{r feature-ing}
+# S'assurer que la table est bien triée par date croissante
+setorder(conso_journaliere, date)
+
+jours_fr <- c("Dimanche", "Lundi", "Mardi", "Mercredi", "Jeudi", "Vendredi", "Samedi")
+
+conso_journaliere[, `:=`(
+  # Variables météorologiques (thermosensibilité et inertie thermique)
+  djc_15         = pmax(0, 15 - temp_moy),           # Degrés-jours chauffage (seuil 15°C)
+  djf_22         = pmax(0, temp_moy - 22),           # Degrés-jours climatisation (seuil 22°C)
+  amplitude_temp = temp_max - temp_min,              # Amplitude thermique journalière
+  temp_lag1      = shift(temp_moy, n = 1, type = "lag"),
+  temp_moy_3j    = frollmean(temp_moy, n = 3, align = "right"),
+  
+  # Variables calendaires
+  annee          = year(date),
+  mois           = factor(month(date), levels = 1:12, labels = month.abb),
+  jour_annee     = yday(date),
+  jour_sem       = factor(jours_fr[wday(date)], 
+                          levels = c("Lundi", "Mardi", "Mercredi", "Jeudi", "Vendredi", "Samedi", "Dimanche")),
+  is_weekend     = as.integer(wday(date) %in% c(1, 7)), # 1 = Dimanche, 7 = Samedi
+  is_ferie       = as.integer(ferie),
+  pont_possible  = as.integer(shift(ferie, 1, type = "lag") | shift(ferie, 1, type = "lead")),
+  
+  # Harmoniques de Fourier pour la saisonnalité annuelle (période 365.25)
+  cos_an_1       = cos(2 * pi * yday(date) / 365.25),
+  sin_an_1       = sin(2 * pi * yday(date) / 365.25),
+  cos_an_2       = cos(4 * pi * yday(date) / 365.25),
+  sin_an_2       = sin(4 * pi * yday(date) / 365.25),
+  
+  # Ruptures structurelles observées sur la tendance (EDA)
+  covid_confinement = as.integer(date >= as.Date("2020-03-17") & date <= as.Date("2020-05-11")),
+  post_sobriete     = as.integer(date >= as.Date("2022-10-01")),
+  
+  # Retards (Lags) de la série cible
+  conso_lag1     = shift(consommation, n = 1, type = "lag"),
+  conso_lag7     = shift(consommation, n = 7, type = "lag")
+)]
+
+# Remplissage des premiers NA créés par les lags (7 premiers jours)
+conso_journaliere[, `:=`(
+  temp_lag1   = nafill(temp_lag1, type = "nocb"),
+  temp_moy_3j = nafill(temp_moy_3j, type = "nocb"),
+  conso_lag1  = nafill(conso_lag1, type = "nocb"),
+  conso_lag7  = nafill(conso_lag7, type = "nocb"),
+  pont_possible = fifelse(is.na(pont_possible), 0L, pont_possible)
+)]
+
+# Aperçu des nouvelles variables créées
+str(conso_journaliere)
+```
+```{r verif-linearisation}
+ggplot(conso_journaliere[djc_15 > 0], aes(x = djc_15, y = consommation)) +
+  geom_point(alpha = 0.15, color = "steelblue") +
+  geom_smooth(method = "lm", color = "red") +
+  labs(title = "Linéarisation de l'effet chauffage via les Degrés-Jours (seuil 15°C)",
+       x = "Degrés-Jours de Chauffage : max(0, 15 - temp_moy)",
+       y = "Puissance moyenne (MW)") +
+  theme_minimal()
+```
+
+
+## V Découpage chronologique Train / Test
+
+```{r split}
+# On conserve les 3 dernières années complètes ( 1095 jours) comme jeu de test pour avoir un jeu de test correspondant à environ 20% des données 
+date_coupure <- max(conso_journaliere$date) - 1095
+
+train_dt <- conso_journaliere[date <= date_coupure]
+test_dt  <- conso_journaliere[date > date_coupure]
+
+cat("Période d'entraînement :", as.character(min(train_dt$date)), "au", as.character(max(train_dt$date)), 
+    "(", nrow(train_dt), "jours )\n")
+cat("Période de test         :", as.character(min(test_dt$date)), "au", as.character(max(test_dt$date)), 
+    "(", nrow(test_dt), "jours )\n")
+
+# Création des séries temporelles ts (fréquence hebdomadaire = 7 pour les modèles SARIMA/ARIMAX)
+y_train <- ts(train_dt$consommation, frequency = 7)
+y_test  <- ts(test_dt$consommation, frequency = 7)
+```
+
+## VI Entraînement, validation et comparaison des modèles
+
+###  Modèles de séries temporelles : ARIMA et SARIMA (Sélection par AIC et BIC)
+
+```{r sarima}
+# Modèles SARIMA univariés (saisonnalité hebdomadaire period = 7, D = 1)
+mod_sarima_1 <- Arima(y_train, 
+                      order = c(1, 0, 1), 
+                      seasonal = list(order = c(1, 1, 1), period = 7))
+
+mod_sarima_2 <- Arima(y_train, 
+                      order = c(2, 0, 1), 
+                      seasonal = list(order = c(1, 1, 1), period = 7))
+
+mod_auto_sarima <- auto.arima(y_train, seasonal = TRUE, stepwise = TRUE)
+
+# Modèle SARIMA avec cycle annuel (4 harmoniques de Fourier)
+fourier_train <- as.matrix(train_dt[, .(cos_an_1, sin_an_1, cos_an_2, sin_an_2)])
+fourier_test  <- as.matrix(test_dt[,  .(cos_an_1, sin_an_1, cos_an_2, sin_an_2)])
+
+mod_sarima_annuel <- Arima(y_train,
+                           order    = c(1, 0, 1),
+                           seasonal = list(order = c(1, 1, 1), period = 7),
+                           xreg     = fourier_train)
+```
+
+```{r}
+# Modèles ARIMA (non saisonniers, d = 1 pour stationnariser la tendance)
+mod_arima_111  <- Arima(y_train, order = c(1, 1, 1))
+mod_arima_212  <- Arima(y_train, order = c(2, 1, 2))
+mod_auto_arima <- auto.arima(y_train, seasonal = FALSE, stepwise = TRUE)
+```
+
+
+```{r comparaison-aic-bic}
+# Tableau comparatif des critères AIC et BIC sur le jeu d'entraînement (Cours Sec. 2.2)
+comparaison_criteres <- data.table(
+  Modele = c("ARIMA(1,1,1)", 
+             "ARIMA(2,1,2)", 
+             "Auto-ARIMA (non saisonnier)",
+             "SARIMA(1,0,1)(1,1,1)[7]", 
+             "SARIMA(2,0,1)(1,1,1)[7]", 
+             "Auto-SARIMA [7]"),
+  AIC = round(c(AIC(mod_arima_111), AIC(mod_arima_212), AIC(mod_auto_arima),
+                AIC(mod_sarima_1), AIC(mod_sarima_2), AIC(mod_auto_sarima)), 1),
+  BIC = round(c(BIC(mod_arima_111), BIC(mod_arima_212), BIC(mod_auto_arima),
+                BIC(mod_sarima_1), BIC(mod_sarima_2), BIC(mod_auto_sarima)), 1)
+)
+
+print(comparaison_criteres[order(AIC)])
+```
+Conformément au cours, la sélection par critères d'information consiste à retenir le modèle minimisant l'AIC et le BIC, réalisant ainsi l'équilibre optimal entre qualité d'ajustement et parcimonie. Deux enseignements principaux se dégagent de ce tableau :L'impact majeur de la saisonnalité hebdomadaire ($s=7$) : Les modèles SARIMA améliorent l'AIC et le BIC de plus de $4\,500$ points par rapport aux modèles ARIMA non saisonniers (77 557.0 contre 82 148.3 pour le meilleur ARIMA), confirmant le poids déterminant du rythme hebdomadaire dans la série.Le choix du modèle SARIMA(1,0,1)(1,1,1)[7] : Il minimise simultanément l'AIC (77 557.0) et le BIC (77 588.9). L'ajout d'un terme autorégressif supplémentaire dans le SARIMA(2,0,1)(1,1,1)[7] n'apporte aucun gain d'ajustement et se voit pénalisé par les deux critères (notamment le BIC à 77 596.1). De plus, cette spécification issue de l'analyse des corrélogrammes devance nettement l'algorithme automatique Auto-SARIMA [7] (78 447.6). Le modèle SARIMA(1,0,1)(1,1,1)[7] est donc retenu pour le diagnostic des résidus et l'évaluation hors échantillon.
+
+
+```{r validation-residus}
+# Résumé et vérification de la blancheur des résidus du meilleur modèle SARIMA retenu
+summary(mod_sarima_1)
+checkresiduals(mod_sarima_1)
+```
+**Validation et diagnostic des résidus du modèle `SARIMA(1,0,1)(1,1,1)[7]` :**
+
+* **Significativité des paramètres :** Les quatre coefficients estimés (`ar1 = 0,9721`, `ma1 = 0,1896`, `sar1 = 0,1310` et `sma1 = -0,9890`) sont hautement significatifs ($|t| > 8$). La valeur proche de $1$ du coefficient autorégressif (`ar1`) reflète la forte inertie quotidienne de la consommation et l'évolution lente du cycle saisonnier annuel, tandis que le terme moyenne mobile saisonnier (`sma1` proche de $-1$) corrige l'effet de la différenciation hebdomadaire ($D = 1$), conformément au diagnostic initial des corrélogrammes. Sur l'échantillon d'apprentissage, le modèle atteint une précision élevée à court terme (`MAPE = 2,18 %`, `MAE = 1 180,0 MW`, `ACF1 = -0,0036`).
+* **Test de blancheur de Ljung-Box :** La statistique $Q^* = 44,852$ associée à une $p$-valeur de $2,31 \times 10^{-6} < 0,05$ conduit au rejet de l'hypothèse nulle de bruit blanc strict sur les 14 premiers retards. Ce résultat s'explique à la fois par la grande taille de l'échantillon ($n > 4\,300$, qui rend le test très sensible aux moindres écarts) et par la nature purement univariée du modèle : ne disposant ni des températures, ni du calendrier des jours fériés, ni du cycle annuel exact ($365,25$ jours), le SARIMA laisse subsister des résidus corrélés lors des jours fériés ou des vagues de froid. Cette limite justifie l'apport de l'approche multivariée **XGBoost** présentée ci-après.
+
+### Modèle Machine Learning : XGBoost
+
+```{r xgboost}
+# Sélection des variables explicatives issues du Feature Engineering
+formule_xgb <- ~ djc_15 + djf_22 + amplitude_temp + temp_lag1 + temp_moy_3j +
+                 jour_sem + is_ferie + pont_possible +
+                 cos_an_1 + sin_an_1 + cos_an_2 + sin_an_2 +
+                 covid_confinement + post_sobriete +
+                 conso_lag1 + conso_lag7
+
+# Création des matrices numériques requises par xgboost
+X_train_xgb <- model.matrix(formule_xgb, data = train_dt)[, -1]
+X_test_xgb  <- model.matrix(formule_xgb, data = test_dt)[, -1]
+
+dtrain <- xgb.DMatrix(data = X_train_xgb, label = train_dt$consommation)
+dtest  <- xgb.DMatrix(data = X_test_xgb,  label = test_dt$consommation)
+
+# Entraînement du modèle XGBoost
+set.seed(123)
+mod_xgb <- xgb.train(
+  params = list(
+    objective        = "reg:squarederror",
+    eval_metric      = "rmse",
+    eta              = 0.05,   # Taux d'apprentissage
+    max_depth        = 6,      # Profondeur maximale des arbres
+    subsample        = 0.8,
+    colsample_bytree = 0.8
+  ),
+  data    = dtrain,
+  nrounds = 400,
+  verbose = 0
+)
+
+# Importance des variables dans XGBoost
+importance_xgb <- xgb.importance(model = mod_xgb)
+xgb.plot.importance(importance_xgb[1:10], main = "Top 10 des variables les plus importantes (XGBoost)")
+```
+
+## VII Prévisions sur le jeu de test et calcul des métriques
+
+```{r evaluation-test}
+#  Prévisions à horizon 3 ans (1 095 jours)
+prev_arima         <- as.numeric(forecast(mod_auto_arima, h = nrow(test_dt))$mean)
+prev_sarima        <- as.numeric(forecast(mod_sarima_1,   h = nrow(test_dt))$mean)
+prev_sarima_annuel <- as.numeric(forecast(mod_sarima_annuel, xreg = fourier_test, h = nrow(test_dt))$mean)
+
+#  Prévision SARIMA à horizon J+1 (one-step-ahead, comparable à XGBoost)
+fit_test_sarima <- Arima(y_test, model = mod_sarima_1)
+prev_sarima_j1  <- as.numeric(fitted(fit_test_sarima))
+
+#  Prévision XGBoost (horizon J+1)
+prev_xgb <- predict(mod_xgb, newdata = dtest)
+
+# Calcul des métriques d'évaluation (MAE, RMSE, MAPE)
+calcul_metriques <- function(y_vrai, y_pred, nom_modele) {
+  erreur <- y_vrai - y_pred
+  data.table(
+    Modele   = nom_modele,
+    MAE_MW   = round(mean(abs(erreur)), 1),
+    RMSE_MW  = round(sqrt(mean(erreur^2)), 1),
+    MAPE_pct = round(mean(abs(erreur / y_vrai)) * 100, 2)
+  )
+}
+
+y_vrai_test <- test_dt$consommation
+
+resultats_test <- rbindlist(list(
+  calcul_metriques(y_vrai_test, prev_arima,         "1. ARIMA (horizon 3 ans)"),
+  calcul_metriques(y_vrai_test, prev_sarima,        "2a. SARIMA[7] (horizon 3 ans)"),
+  calcul_metriques(y_vrai_test, prev_sarima_annuel, "2b. SARIMA[7] + cycle annuel (horizon 3 ans)"),
+  calcul_metriques(y_vrai_test, prev_sarima_j1,     "2c. SARIMA[7] (horizon J+1)"),
+  calcul_metriques(y_vrai_test, prev_xgb,           "3. XGBoost (horizon J+1)")
+))
+
+print(resultats_test[order(RMSE_MW)])
+```
+
+**Interprétation des performances sur le jeu de test (20 % — 1 095 jours) :**
+
+L'évaluation hors échantillon met en évidence le rôle déterminant de l'horizon de prévision ($J+1$ vs $3\text{ ans}$) et de l'intégration des variables explicatives issues du *Feature Engineering* :
+
+* **1. Comparaison à horizon court terme ($J+1$) — Supériorité de XGBoost face au SARIMA :**
+  * **`XGBoost (horizon J+1)` (`MAPE = 1,45 %`, `MAE = 745,5 MW`, `RMSE = 999,1 MW`) :** Le modèle de Machine Learning surpasse nettement l'approche univariée, réduisant l'erreur quadratique moyenne (RMSE) de plus de **$42\,\%$** par rapport au SARIMA à même horizon (`999,1 MW` contre `1 723,9 MW`). L'intégration directe de la thermosensibilité (`djc_15`, `djf_22`), de l'inertie thermique, des jours fériés et des retards autorégressifs (`conso_lag1`, `conso_lag7`) permet de capter finement les variations journalières et les vagues de froid.
+  * **`SARIMA[7] (horizon J+1)` (`MAPE = 2,25 %`, `MAE = 1 163,7 MW`, `RMSE = 1 723,9 MW`) :** Évalué à un pas de temps glissant ($J+1$), le modèle `SARIMA(1,0,1)(1,1,1)[7]` offre des performances tout à fait honorables avec seulement $2,25\,\%$ d'erreur relative moyenne, très proches de celles observées sur l'échantillon d'apprentissage (`MAPE = 2,18 %`), confirmant l'absence de surapprentissage. Il reste toutefois limité lors des ruptures calendaires (jours fériés) et des chocs thermiques soudains.
+
+* **2. Comparaison à horizon long terme ($3\text{ ans}$ — 1 095 jours) — L'importance de la double saisonnalité :**
+  * **`SARIMA[7] + cycle annuel` (`MAPE = 5,98 %`, `MAE = 3 098,1 MW`, `RMSE = 4 164,9 MW`) :** L'ajout des harmoniques de Fourier pour modéliser le cycle annuel ($365,25\text{ jours}$) divise par plus de deux l'erreur de prévision à 3 ans par rapport au SARIMA hebdomadaire seul (`MAPE` passant de $14,37\,\%$ à $5,98\,\%$), permettant de reproduire l'alternance hiver/été sans information météorologique.
+  * **`SARIMA[7]` (`MAPE = 14,37 %`) et `ARIMA` (`MAPE = 19,07 %`) à horizon 3 ans :** Sans cycle annuel ni variables exogènes, la trajectoire du `SARIMA[7]` converge vers un profil hebdomadaire moyen autour de $51\,000\text{ MW}$, tandis que celle de l'`ARIMA` non saisonnier s'écrase vers une constante, ce qui explique leurs erreurs élevées sur les pics hivernaux et creux estivaux.
+
+
+## VIII Forecasting et comparaison visuelle
+
+```{r}
+test_dt[, `:=`(
+  pred_arima         = prev_arima,
+  pred_sarima        = prev_sarima,
+  pred_sarima_annuel = prev_sarima_annuel,
+  pred_sarima_j1     = prev_sarima_j1,
+  pred_xgb           = prev_xgb
+)]
+
+# Graphique 1 : Prévisions multi-horizon (3 ans) avec cycle annuel corrigé
+ggplot(test_dt, aes(x = date)) +
+  geom_line(aes(y = consommation, color = "Observé (RTE)"), alpha = 0.75, linewidth = 0.5) +
+  geom_line(aes(y = pred_sarima_annuel, color = "SARIMA[7] + cycle annuel (3 ans)"), alpha = 0.85, linewidth = 0.5) +
+  geom_line(aes(y = pred_xgb, color = "XGBoost (J+1)"), alpha = 0.75, linewidth = 0.5) +
+  scale_color_manual(values = c("Observé (RTE)" = "black", 
+                                "SARIMA[7] + cycle annuel (3 ans)" = "darkorange", 
+                                "XGBoost (J+1)" = "firebrick")) +
+  labs(title = "Prévisions de la consommation électrique sur le jeu de test (20%)",
+       x = "Date", y = "Puissance moyenne (MW)", color = "") +
+  theme_minimal() +
+  theme(legend.position = "top")
+
+# Graphique 2 : Zoom sur l'hiver 2025 (comparaison à horizon J+1 : SARIMA vs XGBoost)
+zoom_hiver <- test_dt[date >= as.Date("2025-01-01") & date <= as.Date("2025-02-28")]
+
+ggplot(zoom_hiver, aes(x = date)) +
+  geom_line(aes(y = consommation, color = "Observé (RTE)"), linewidth = 0.9) +
+  geom_line(aes(y = pred_sarima_annuel, color = "SARIMA[7] + annuel (3 ans)"), linetype = "dotted", linewidth = 0.8) +
+  geom_line(aes(y = pred_sarima_j1, color = "SARIMA[7] (J+1)"), linetype = "dashed", linewidth = 0.8) +
+  geom_line(aes(y = pred_xgb, color = "XGBoost (J+1)"), linewidth = 0.8) +
+  scale_color_manual(values = c("Observé (RTE)" = "black", 
+                                "SARIMA[7] + annuel (3 ans)" = "goldenrod3",
+                                "SARIMA[7] (J+1)" = "darkorange",
+                                "XGBoost (J+1)" = "firebrick")) +
+  labs(title = "Zoom Hiver 2025 : Comparaison Observé vs SARIMA vs XGBoost",
+       x = "Date", y = "Puissance moyenne (MW)", color = "") +
+  theme_minimal() +
+  theme(legend.position = "top")
+```
+
+  
