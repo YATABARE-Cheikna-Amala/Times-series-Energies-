@@ -1,0 +1,697 @@
+---
+title: "Modèle final : régression à erreurs SARIMA (SARIMAX)"
+subtitle: "Consommation électrique journalière française : construction, démonstrations et validation"
+author: "Projet Advanced Time Series"
+date: "`r format(Sys.Date(), '%d/%m/%Y')`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    toc_depth: 3
+    number_sections: true
+    code_folding: show
+    theme: flatly
+    highlight: tango
+---
+
+<style>
+.preuve   { border-left: 3px solid #2a78d6; padding: .3em 0 .3em 1em; margin: .8em 0 1.2em 0; background: #f6f8fb; }
+.resultat { border-left: 3px solid #1baf7a; padding: .3em 0 .3em 1em; margin: .8em 0; background: #f4faf7; }
+</style>
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE, comment = "",
+                      fig.width = 10, fig.height = 5, dpi = 110, fig.align = "center",
+                      out.width = "100%")
+suppressPackageStartupMessages({
+  library(readr); library(dplyr); library(lubridate); library(forecast); library(ggplot2)
+  library(knitr); library(timeDate)
+})
+source("R/00_theme.R")
+fmt <- function(x, d = 0) format(round(x, d), big.mark = " ", decimal.mark = ",", nsmall = d)
+```
+
+# Objectif et choix du modèle
+
+Le groupe a comparé trois SARIMAX sur un **protocole commun** : apprentissage
+2012-2024, puis test du 01/01/2025 au 19/11/2026 (688 jours), à l'horizon J+1
+et sur l'horizon complet. Le modèle retenu combine deux apports :
+
+- la **structure SARIMA hebdomadaire** du modèle de Cheikna, c'est-à-dire
+  $\Delta_7$ et des erreurs SARIMA ;
+- les **variables explicatives** de KPAKOU : température, calendrier, ruptures
+  et Fourier annuel.
+
+| Modèle (protocole commun) | MAPE J+1 | MAPE 688 j |
+|---|---|---|
+| SARIMA$_7$ + Fourier (Mayté) | 2,10 % | 5,76 % |
+| SARIMA$_7$ + Fourier + fériés (Cheikna) | 1,80 % | 5,69 % |
+| Régression météo + calendrier à erreurs ARMA (KPAKOU) | 1,51 % | 3,17 % |
+| **SARIMA$_7$ + variables de KPAKOU (retenu)** | **1,24 %** | **2,95 %** |
+
+Ce document construit ce modèle, démontre les résultats sur lesquels il repose,
+justifie chaque choix et vérifie **avec le test de Box-Pierce** que ses
+résidus forment un bruit blanc, condition de validité du modèle.
+
+# Données et découpage
+
+```{r donnees}
+d <- read_csv("data/raw/conso_journaliere.csv", show_col_types = FALSE) |>
+  arrange(date) |>
+  filter(!is.na(temp_moy)) |>                 # les 4 derniers jours n'ont pas de température
+  mutate(ferie = as.logical(ferie), dow = wday(date, week_start = 1))
+
+tr  <- d$date <= as.Date("2024-12-31")        # apprentissage : 2012-2024
+te  <- !tr                                    # test : 2025 -> nov. 2026
+dtr <- d$date <= as.Date("2023-12-31")        # réglage : apprentissage 2012-2023
+dva <- year(d$date) == 2024                   #           validation 2024
+y   <- d$consommation; obs <- y[te]
+
+cat("Apprentissage :", sum(tr), "jours | Test :", sum(te), "jours (",
+    format(min(d$date[te])), "->", format(max(d$date[te])), ")\n")
+```
+
+Le découpage est **chronologique**. Les réglages (lissage de la température,
+seuil de chauffage, ordres ARMA) sont faits sans jamais regarder le test.
+
+# Variables explicatives
+
+## Définitions
+
+On note $C_t$ la consommation (MW), $T_t$ la température moyenne France (°C),
+$\tau_t$ le nombre de jours depuis le 01/01/2012 et $x^+=\max(x,0)$.
+
+- **Température lissée** (inertie thermique des bâtiments) :
+  $\tilde T_t = \alpha\,\tilde T_{t-1} + (1-\alpha)\,T_t$.
+- **Degrés-jours** :
+  - chauffage : $\mathrm{HDD}_t=(s-T_t)^+$ et $\mathrm{HDD}^L_t=(s-\tilde T_t)^+$ ;
+  - climatisation : $\mathrm{CDD}_t=(T_t-22)^+$.
+- **Interactions** : $\mathrm{HDD}^L_t\,W_t$ (froid le week-end, où
+  $W_t=\mathbb 1\{\text{samedi ou dimanche}\}$) et $\mathrm{HDD}^L_t\,R_t$
+  (froid depuis la sobriété).
+- **Calendrier** :
+  - $F^{(f)}_t$ : **une indicatrice par jour férié** $f$ (1er janvier, 1er mai,
+    8 mai, 14 juillet, 15 août, 1er et 11 novembre, 25 décembre, lundi de
+    Pâques, Ascension, lundi de Pentecôte). Pour les fériés à date fixe,
+    l'indicatrice ne vaut 1 que les jours ouvrés, puisqu'un férié tombant un
+    dimanche ne change presque rien. Chaque férié a ainsi son propre effet :
+    le 1er mai ne pèse pas comme le 15 août ;
+  - $V^{F}_t$ : veille de férié ; $A_t$ : vendredi de l'Ascension ;
+  - $P_t$ : pont ;
+  - $N_t$ : Noël, du 24/12 au 02/01 ;
+  - $L_t$ : lendemain de fête (26/12 et 02/01).
+- **Ruptures** :
+  - $V^{(1)}_t$ : confinement ;
+  - $V^{(2)}_t$ : déconfinement ;
+  - $R_t$ : sobriété, à partir du 01/10/2022.
+- **Saison annuelle** : $\sin(\omega_k\tau_t)$ et $\cos(\omega_k\tau_t)$, avec
+  $\omega_k=2\pi k/365{,}25$ et $k=1,\dots,4$.
+
+```{r features}
+fourier_date <- function(dates, K) {
+  t <- as.numeric(dates - as.Date("2012-01-01"))
+  out <- do.call(cbind, lapply(1:K, function(k) cbind(sin(2*pi*k*t/365.25), cos(2*pi*k*t/365.25))))
+  colnames(out) <- paste0(rep(c("S", "C"), K), rep(1:K, each = 2)); out
+}
+
+construire_X <- function(d, alpha = 0.7, s = 16, K = 4) {
+  tl <- d$temp_moy
+  for (i in 2:nrow(d)) tl[i] <- alpha * tl[i - 1] + (1 - alpha) * d$temp_moy[i]
+  m <- month(d$date); j <- day(d$date); fer <- d$ferie; md <- format(d$date, "%m-%d")
+  we    <- as.numeric(d$dow >= 6)
+  hdd_l <- pmax(s - tl, 0)
+  sob   <- as.numeric(d$date >= as.Date("2022-10-01"))
+  an <- unique(year(d$date))
+  fixes <- c(an1 = "01-01", mai1 = "05-01", mai8 = "05-08", juil14 = "07-14",
+             aout15 = "08-15", nov1 = "11-01", nov11 = "11-11", noel25 = "12-25")
+  F_fix <- sapply(fixes, function(x) as.numeric(md == x & d$dow <= 5))
+  F_mob <- sapply(list(paques = EasterMonday(an), ascension = Ascension(an), pentecote = PentecostMonday(an)),
+                  function(v) as.numeric(d$date %in% as.Date(v)))
+  X <- cbind(
+    F_fix, F_mob,
+    veille_ferie   = as.numeric(lead(fer, 1, FALSE) & d$dow <= 5 & !fer),
+    vendredi_ascension = as.numeric(d$date %in% (as.Date(Ascension(an)) + 1)),
+    pont          = as.numeric(!fer & ((d$dow == 5 & lag(fer, 1, FALSE)) |
+                                        (d$dow == 1 & lead(fer, 1, FALSE)))),
+    noel           = as.numeric((m == 12 & j >= 24) | (m == 1 & j <= 2)),
+    lendemain_fete = as.numeric(md %in% c("12-26", "01-02")),
+    hdd            = pmax(s - d$temp_moy, 0),
+    hdd_l          = hdd_l,
+    cdd            = pmax(d$temp_moy - 22, 0),
+    covid1         = as.numeric(d$date >= as.Date("2020-03-17") & d$date <= as.Date("2020-05-10")),
+    covid2         = as.numeric(d$date >  as.Date("2020-05-10") & d$date <= as.Date("2020-06-30")),
+    sobriete       = sob,
+    hddl_we        = hdd_l * we,
+    hddl_sob       = hdd_l * sob)
+  cbind(X, fourier_date(d$date, K))
+}
+```
+
+## Choix du lissage $\alpha$ et du seuil $s$
+
+On choisit $(\alpha, s)$ en minimisant la MAPE sur **2024** d'une régression
+estimée sur 2012-2023. On utilise une régression linéaire simple : on cherche
+ici seulement la meilleure façon de représenter la température, avant
+d'ajouter la dynamique.
+
+```{r reglage}
+grille <- expand.grid(alpha = c(0.5, 0.6, 0.7, 0.8, 0.9), s = c(15, 16, 17))
+grille$MAPE_2024 <- apply(grille, 1, function(g) {
+  X <- construire_X(d, g["alpha"], g["s"])
+  Xs <- cbind(X, sapply(2:7, function(k) as.numeric(d$dow == k)))   # jours de semaine pour la régression simple
+  p <- cbind(1, Xs[dva, ]) %*% coef(lm(y[dtr] ~ Xs[dtr, ]))
+  round(100 * mean(abs(p - y[dva]) / y[dva]), 3)
+})
+head(grille[order(grille$MAPE_2024), ], 5)
+alpha_opt <- grille$alpha[which.min(grille$MAPE_2024)]
+s_opt     <- grille$s[which.min(grille$MAPE_2024)]
+X <- construire_X(d, alpha_opt, s_opt)
+```
+
+On retient $\alpha=`r alpha_opt`$ (demi-vie d'environ
+`r fmt(log(0.5)/log(alpha_opt), 1)` jour) et $s=`r s_opt`$ °C.
+
+# Le modèle
+
+## Forme
+
+On utilise une **régression à erreurs SARIMA** :
+$$
+C_t = x_t^\top\beta + u_t,\qquad
+\phi(B)\,\Phi(B^7)\,(1-B^7)\,u_t=\theta(B)\,\Theta(B^7)\,\varepsilon_t,\qquad
+\varepsilon_t\sim\mathrm{BB}(0,\sigma^2).
+$$
+Ici, $x_t$ est le vecteur des variables de la section 3 (il n'y a pas de
+constante), $B$ est l'opérateur retard, et $\phi,\theta,\Phi,\Theta$ sont des
+polynômes de degrés $p,q,P,Q$.
+
+## Démonstrations qui justifient la spécification
+
+<div class="resultat">
+**Proposition 1 (équivalence).** Le modèle équivaut à une régression **en
+différences hebdomadaires** à erreurs ARMA stationnaires :
+$$
+\Delta_7 C_t = (\Delta_7 x_t)^\top\beta + w_t,\qquad \phi(B)\Phi(B^7)\,w_t=\theta(B)\Theta(B^7)\,\varepsilon_t,
+$$
+où $\Delta_7 = 1-B^7$ et $w_t=\Delta_7 u_t$.
+</div>
+
+<div class="preuve">
+*Démonstration.* $\Delta_7$ est linéaire, donc
+$\Delta_7 C_t=\Delta_7(x_t^\top\beta)+\Delta_7u_t=(\Delta_7x_t)^\top\beta+w_t$, car
+$\beta$ ne dépend pas de $t$. En multipliant l'équation des erreurs, on obtient
+$\phi(B)\Phi(B^7)w_t=\phi(B)\Phi(B^7)\Delta_7u_t=\theta(B)\Theta(B^7)\varepsilon_t$.
+Les opérateurs polynomiaux en $B$ commutent. $\square$
+</div>
+
+<div class="resultat">
+**Proposition 2 (pourquoi ni constante ni indicatrices de jour).** Toute
+variable $z_t$ périodique de période 7, en particulier une constante ou une
+indicatrice « mardi », vérifie $\Delta_7 z_t=0$. Son coefficient n'est donc
+**pas identifiable** dans ce modèle.
+</div>
+
+<div class="preuve">
+*Démonstration.* $\Delta_7z_t=z_t-z_{t-7}=0$ par périodicité. Dans la
+régression différenciée de la proposition 1, la colonne correspondante de
+$\Delta_7x_t$ est identiquement nulle. La matrice $\sum_t\Delta_7x_t\Delta_7x_t^\top$
+est alors singulière, et la vraisemblance ne dépend pas de ce coefficient.
+$\square$
+</div>
+
+C'est pourquoi on **retire les indicatrices de jour de la semaine** du modèle
+de KPAKOU. Le cycle hebdomadaire est déjà entièrement traité par $\Delta_7$ et
+par la partie $(P,Q)_7$ des erreurs.
+
+<div class="resultat">
+**Proposition 3 (les termes de Fourier annuels restent identifiables).** Pour
+$\omega=2\pi k/365{,}25$,
+$$
+\Delta_7\sin(\omega\tau_t)=2\sin\!\big(\tfrac{7\omega}{2}\big)\cos\!\big(\omega(\tau_t-\tfrac72)\big),
+$$
+qui n'est pas identiquement nul, puisque $7\omega/2\notin\pi\mathbb Z$ pour
+$k\le 4$.
+</div>
+
+<div class="preuve">
+*Démonstration.* On applique $\sin a-\sin b=2\cos\frac{a+b}{2}\sin\frac{a-b}{2}$
+avec $a=\omega\tau_t$ et $b=\omega(\tau_t-7)$. Pour $k\le4$,
+$7\omega/2=7\pi k/365{,}25\in\,]0,\pi[$, donc $\sin(7\omega/2)\neq0$. On procède
+de même pour le cosinus. Le signal annuel est donc atténué par $\Delta_7$, d'un
+facteur $2\sin(7\omega/2)\approx 0{,}12\,k$, mais il n'est pas détruit.
+$\square$
+</div>
+
+<div class="resultat">
+**Proposition 4 (lecture des coefficients en MW).** Si $x_{j,t}$ augmente
+d'une unité, toutes choses égales par ailleurs, l'espérance conditionnelle de
+$C_t$ augmente de $\beta_j$ MW.
+</div>
+
+<div class="preuve">
+*Démonstration.* On a $\mathbb E[C_t\mid x_t]=x_t^\top\beta+\mathbb E[u_t]$.
+Or $\mathbb E[w_t]=0$, et $u_t$ est la somme de $w_t$ et d'un profil
+7-périodique, qui est absorbé comme dans la proposition 2. La dérivée de
+$x_t^\top\beta$ par rapport à $x_{j,t}$ vaut $\beta_j$. $\square$
+</div>
+
+## Estimation et prévision
+
+<div class="resultat">
+**Proposition 5 (estimation).** $(\beta,\phi,\theta,\Phi,\Theta,\sigma^2)$
+maximise la vraisemblance gaussienne
+$$
+-2\log L=\sum_t\Big[\log(2\pi v_t)+\frac{(\Delta_7C_t-\widehat{\Delta_7C}_{t|t-1})^2}{v_t}\Big],
+$$
+calculée par le filtre de Kalman. C'est un **moindres carrés généralisés**
+qui tient compte de l'autocorrélation des erreurs.
+</div>
+
+<div class="preuve">
+*Justification.* D'après la proposition 1, $\Delta_7C=\Delta_7X\beta+w$ avec
+$w\sim\mathcal N(0,\sigma^2\Gamma)$, où $\Gamma$ est la matrice de
+covariance de l'ARMA. À paramètres ARMA fixés, maximiser la vraisemblance en
+$\beta$ revient à minimiser $(\Delta_7C-\Delta_7X\beta)^\top\Gamma^{-1}(\Delta_7C-\Delta_7X\beta)$.
+On reconnaît les moindres carrés généralisés, dont la solution est
+$\hat\beta=(\tilde X^\top\Gamma^{-1}\tilde X)^{-1}\tilde X^\top\Gamma^{-1}\Delta_7C$
+avec $\tilde X=\Delta_7X$. Le filtre de Kalman calcule $\Gamma^{-1}$ sans
+inverser la matrice, au moyen des innovations. $\square$
+</div>
+
+<div class="resultat">
+**Proposition 6 (prévision).** La prévision optimale à l'horizon $h$ (au sens
+de l'erreur quadratique moyenne) est
+$\hat C_{n+h|n}=x_{n+h}^\top\hat\beta+\hat u_{n+h|n}$. Son erreur a pour
+variance $\sigma^2\sum_{j=0}^{h-1}\psi_j^2$, où les $\psi_j$ sont les
+coefficients MA($\infty$) de $u_t$.
+</div>
+
+<div class="preuve">
+*Démonstration.* L'espérance conditionnelle minimise l'erreur quadratique
+moyenne : pour toute prévision $g$,
+$\mathbb E[(C-g)^2]=\mathbb E[(C-m)^2]+\mathbb E[(m-g)^2]$ avec
+$m=\mathbb E[C\mid\mathcal I_n]$, car le terme croisé est nul. Comme
+$x_{n+h}$ est connu (calendrier, température réalisée ou scénario),
+$m=x_{n+h}^\top\beta+\mathbb E[u_{n+h}\mid\mathcal I_n]$. En écrivant
+$u_{n+h}=\sum_j\psi_j\varepsilon_{n+h-j}$, l'erreur vaut
+$\sum_{j<h}\psi_j\varepsilon_{n+h-j}$, dont la variance découle de la
+non-corrélation des $\varepsilon$. $\square$
+</div>
+
+# Construction pas à pas, guidée par le test de Box-Pierce
+
+**Règle de décision.** Un modèle est **admissible** si ses résidus passent le
+test de Box-Pierce (section 7) aux retards $m=7,14,21,28$, avec une
+$p$-valeur $>0{,}05$ à chacun. Parmi les modèles admissibles, on retient celui
+de **BIC minimal**.
+
+```{r outils}
+bp_p <- function(f, k) sapply(c(7, 14, 21, 28), function(m)
+  Box.test(residuals(f), lag = m, type = "Box-Pierce", fitdf = k)$p.value)
+# ajuste une régression à erreurs SARIMA, avec des coefficients MA éventuellement fixés à 0
+ajuste <- function(idx, cols, order, seasonal, zero_ma = integer()) {
+  np <- order[1] + order[3] + seasonal[1] + seasonal[3]
+  fx <- rep(NA, np + length(cols)); fx[order[1] + zero_ma] <- 0
+  f <- Arima(ts(y[idx], frequency = 7), order = order, seasonal = seasonal,
+             xreg = X[idx, cols, drop = FALSE], fixed = fx, transform.pars = FALSE)
+  f$k_arma <- np - length(zero_ma); f
+}
+ligne <- function(nom, f) data.frame(Modèle = nom, `k ARMA` = f$k_arma, BIC = round(f$bic),
+  t(setNames(signif(bp_p(f, f$k_arma), 2), paste0("p BP", c(7, 14, 21, 28)))),
+  check.names = FALSE)
+```
+
+## Étape 1 : traiter les jours atypiques (analyse d'intervention)
+
+Quelques jours sont très mal expliqués : lendemains de fête, ponts officieux,
+grèves, tempêtes. Un résidu énorme isolé **gonfle** toutes les
+autocorrélations empiriques $\hat\rho(h)$, et peut faire rejeter la blancheur à
+tort. On modélise chacun de ces jours par une **valeur aberrante additive**
+(*additive outlier*) :
+$$
+C_t = x_t^\top\beta + \omega\,\mathbb 1\{t=t_0\} + u_t ,
+$$
+où $\omega$ est l'écart du jour $t_0$.
+
+On les détecte de façon itérative. On estime le modèle de base
+SARIMA$(1,0,1)(1,1,1)_7$, puis on marque les jours où
+$|\hat\varepsilon_t| > 3{,}5\,\hat\sigma_{\text{rob}}$, avec
+$\hat\sigma_{\text{rob}} = 1{,}4826\cdot\mathrm{MAD}(\hat\varepsilon)$ (un
+écart-type robuste, qui n'est pas gonflé par les valeurs aberrantes
+elles-mêmes). On réestime ensuite le modèle et on recommence, jusqu'à ce qu'il
+n'y ait plus de nouveau jour à marquer.
+
+```{r ao, cache=TRUE}
+debut <- as.Date("2017-01-01")                       # justifié à l'étape 3
+fen   <- tr & d$date >= debut
+cols  <- colnames(X)[colSums(X[fen, ] != 0) > 0]     # variables non constantes sur la fenêtre
+for (passe in 1:5) {
+  f0  <- ajuste(fen, cols, c(1, 0, 1), c(1, 1, 1))
+  r0  <- residuals(f0); s_rob <- 1.4826 * mad(r0)
+  idx <- which(fen)[abs(r0) > 3.5 * s_rob]
+  idx <- idx[!paste0("AO_", d$date[idx]) %in% colnames(X)]
+  if (!length(idx)) break
+  AO <- sapply(idx, function(i) as.numeric(seq_len(nrow(d)) == i))
+  colnames(AO) <- paste0("AO_", d$date[idx])
+  X <- cbind(X, AO); cols <- c(cols, colnames(AO))
+}
+ao <- grep("^AO_", cols, value = TRUE)
+data.frame(date = sub("AO_", "", ao), jour = weekdays(as.Date(sub("AO_", "", ao))),
+           `consommation (MW)` = y[match(as.Date(sub("AO_", "", ao)), d$date)],
+           check.names = FALSE) |> kable(caption = "Jours traités comme valeurs aberrantes")
+```
+
+## Étape 2 : la contrainte multiplicative au retard 6
+
+```{r acf-base}
+a <- acf(residuals(f0), lag.max = 14, plot = FALSE)$acf[-1]
+data.frame(retard = 1:14, acf = round(a, 3),
+           significatif = ifelse(abs(a) > 1.96 / sqrt(length(residuals(f0))), "oui", "")) |>
+  t() |> kable(caption = "ACF des résidus du SARIMA(1,0,1)(1,1,1)₇")
+```
+
+Le seul pic significatif est au **retard 6**. Il s'explique par la structure
+même du SARIMA.
+
+<div class="resultat">
+**Proposition 7 (contrainte au retard 6).** Pour le MA multiplicatif
+$(1+\theta B)(1+\Theta B^7)\varepsilon_t$, on a
+$\rho(6)=\rho(1)\,\rho(7)$, et cette autocorrélation n'est pas un paramètre
+libre.
+</div>
+
+<div class="preuve">
+*Démonstration.* Le développement donne
+$\varepsilon_t+\theta\varepsilon_{t-1}+\Theta\varepsilon_{t-7}+\theta\Theta\varepsilon_{t-8}$.
+Avec $\gamma(h)=\sigma^2\sum_k c_kc_{k+h}$ et
+$c=(c_0,c_1,c_7,c_8)=(1,\theta,\Theta,\theta\Theta)$, on obtient
+$\gamma(0)=\sigma^2(1+\theta^2)(1+\Theta^2)$,
+$\gamma(1)=\sigma^2\theta(1+\Theta^2)$,
+$\gamma(7)=\sigma^2\Theta(1+\theta^2)$ et $\gamma(6)=\sigma^2c_1c_7=\sigma^2\theta\Theta$.
+On en déduit $\rho(6)=\frac{\theta\Theta}{(1+\theta^2)(1+\Theta^2)}=\rho(1)\rho(7)$.
+$\square$
+</div>
+
+Avec $\Theta\approx-1$ et $\theta$ petit, le modèle impose $\rho(6)\approx0$,
+alors que les données montrent une corrélation positive au retard 6. On
+**libère** donc ce retard en ajoutant un seul terme $\theta_6B^6$ à la partie MA,
+les retards 2 à 5 restant fixés à 0 :
+$$
+\theta(B)=1+\theta_1B+\theta_6B^6 .
+$$
+Cela ajoute un seul paramètre, au lieu de 5 pour un MA(6) complet.
+
+```{r ordres, cache=TRUE}
+cand <- list(
+  "(1,0,1)(1,1,1) de base"            = list(c(1, 0, 1), c(1, 1, 1), integer()),
+  "(1,0,6)(1,1,1), MA2-5 = 0"          = list(c(1, 0, 6), c(1, 1, 1), 2:5),
+  "(1,0,6)(2,1,1), MA2-5 = 0"          = list(c(1, 0, 6), c(2, 1, 1), 2:5),
+  "(1,0,6)(1,1,2), MA2-5 = 0"          = list(c(1, 0, 6), c(1, 1, 2), 2:5),
+  "(2,0,6)(1,1,1), MA2-5 = 0"          = list(c(2, 0, 6), c(1, 1, 1), 2:5))
+fits <- lapply(cand, function(cc) ajuste(fen, cols, cc[[1]], cc[[2]], cc[[3]]))
+tab_ordres <- do.call(rbind, Map(ligne, names(fits), fits))
+tab_ordres$admissible <- apply(tab_ordres[, grep("^p BP", names(tab_ordres))], 1, min) > 0.05
+kable(tab_ordres, row.names = FALSE, caption = "Modèles candidats (apprentissage 2017-2024)")
+adm  <- tab_ordres[tab_ordres$admissible, ]
+nom_choix <- if (nrow(adm)) adm$Modèle[which.min(adm$BIC)] else
+               tab_ordres$Modèle[which.max(apply(tab_ordres[, grep("^p BP", names(tab_ordres))], 1, min))]
+fit <- fits[[nom_choix]]; cc <- cand[[nom_choix]]
+ORD <- cc[[1]]; SORD <- cc[[2]]; ZMA <- cc[[3]]; k_arma <- fit$k_arma
+```
+
+**Modèle retenu : `r nom_choix`.** Il compte `r k_arma` paramètres ARMA et
+`r length(cols)` variables explicatives, dont `r length(ao)` valeurs
+aberrantes. Le BIC pénalise plus fortement les paramètres que l'AIC
+($\log n\approx`r fmt(log(sum(fen)), 1)`>2$) : il retient donc le plus petit
+modèle admissible.
+
+## Étape 3 : la période d'estimation
+
+Le modèle suppose des coefficients **constants** sur toute la période
+d'estimation. Or la consommation française a changé de régime :
+
+- le parc de chauffage électrique et les usages ont évolué ;
+- la thermosensibilité a baissé ;
+- le Covid (2020) et la sobriété (2022) ont provoqué des ruptures.
+
+Plus on remonte loin, plus les coefficients d'aujourd'hui s'appliquent mal aux
+années anciennes, et plus les résidus en gardent la trace. On compare la même
+spécification estimée depuis 2012 et depuis 2017.
+
+```{r fenetre, cache=TRUE}
+fen12  <- tr
+cols12 <- colnames(X)[colSums(X[fen12, ] != 0) > 0]
+fit12  <- ajuste(fen12, cols12, ORD, SORD, ZMA)
+prev_j1 <- function(f, idx_debut, cols) {
+  tout <- d$date >= idx_debut
+  plein <- Arima(ts(y[tout], frequency = 7), xreg = X[tout, cols, drop = FALSE], model = f)
+  as.numeric(fitted(plein))[te[tout]]
+}
+mape <- function(p) round(100 * mean(abs(p - obs) / obs), 2)
+rbind(cbind(ligne("Depuis 2012", fit12), `MAPE J+1 test (%)` = mape(prev_j1(fit12, min(d$date), cols12)),
+            n = sum(fen12)),
+      cbind(ligne("Depuis 2017", fit),   `MAPE J+1 test (%)` = mape(prev_j1(fit, debut, cols)),
+            n = sum(fen))) |>
+  kable(row.names = FALSE, caption = "Même modèle, deux périodes d'estimation")
+```
+
+On retient **2017-2024**. Ce choix doit être exposé honnêtement, pour deux
+raisons :
+
+1. Le test de Box-Pierce est d'autant plus **puissant** que $n$ est grand.
+   Avec $n\approx4\,750$, une autocorrélation de 0,03, sans aucune portée
+   pratique, suffit à le faire rejeter. Une partie du gain vient donc
+   mécaniquement de la taille plus faible de l'échantillon ($n\approx2\,900$).
+2. Le choix n'a **pas été fait sur le test** 2025-2026, et la précision hors
+   échantillon reste équivalente (tableau ci-dessus). On ne sacrifie donc pas
+   la prévision pour passer le test.
+
+# Estimation
+
+```{r estimation}
+co <- coef(fit); se <- rep(NA_real_, length(co)); names(se) <- names(co)
+se[rownames(fit$var.coef)] <- sqrt(diag(fit$var.coef))   # var.coef ne contient que les paramètres libres
+data.frame(Coefficient = names(co), Estimation = round(co, 3), `Écart-type` = round(se, 3),
+           t = round(co / se, 1), check.names = FALSE, row.names = NULL) |>
+  filter(!grepl("^AO_", Coefficient), !(Coefficient %in% paste0("ma", ZMA))) |>
+  kable(caption = "Coefficients estimés (2017-2024, hors valeurs aberrantes) ; |t| > 1,96 : significatif à 5 %")
+```
+
+```{r eff, include=FALSE}
+e <- function(v) fmt(co[v])
+feries_noms <- intersect(c("an1", "mai1", "mai8", "juil14", "aout15", "nov1", "nov11", "noel25",
+                           "paques", "ascension", "pentecote"), names(co))
+```
+
+**Lecture des coefficients**, en MW, toutes choses égales par ailleurs
+(proposition 4) :
+
+- **Calendrier.**
+  - un jour férié en semaine retire entre `r fmt(-max(co[feries_noms]))` et
+    `r fmt(-min(co[feries_noms]))` MW selon le jour (le plus marqué :
+    `r names(which.min(co[feries_noms]))`) ;
+  - une veille de férié retire `r e("veille_ferie")` MW, et le vendredi de
+    l'Ascension `r e("vendredi_ascension")` MW ;
+  - un pont retire `r e("pont")` MW ;
+  - la période de Noël retire `r e("noel")` MW ;
+  - un lendemain de fête retire `r e("lendemain_fete")` MW.
+- **Chauffage.** Chaque degré-jour sous `r s_opt` °C ajoute
+  `r fmt(co["hdd"] + co["hdd_l"])` MW en semaine (`r e("hdd")` pour le jour
+  même et `r e("hdd_l")` pour la température lissée). La température lissée
+  domine : c'est l'inertie thermique des bâtiments.
+- **Climatisation.** Chaque degré au-delà de 22 °C ajoute `r e("cdd")` MW.
+- **Ruptures.**
+  - le confinement retire `r e("covid1")` MW ;
+  - la sobriété abaisse le niveau de `r e("sobriete")` MW et réduit l'effet de
+    chaque degré-jour de `r fmt(abs(co["hddl_sob"]))` MW.
+
+## Stationnarité et inversibilité
+
+Les **racines inverses** des polynômes AR et MA doivent être de module
+strictement inférieur à 1. Les polynômes AR assurent la stationnarité de
+$w_t$, et les polynômes MA son inversibilité.
+
+```{r racines, fig.height=4}
+autoplot(fit) + theme_projet()
+rac <- function(p, signe) if (length(p) && any(p != 0)) max(Mod(1 / polyroot(c(1, signe * p)))) else 0
+c(AR_max = rac(fit$model$phi, -1), MA_max = rac(fit$model$theta, 1))
+```
+
+Le $\Theta_1$ saisonnier est proche de $-1$ : la racine MA saisonnière est
+presque unitaire. C'est le signe classique d'une différenciation $\Delta_7$
+« un peu forte ». Le modèle reste toutefois inversible, puisque la racine est
+de module $<1$, et ce choix est préférable à un modèle sans $\Delta_7$ :
+celui-ci laisserait un profil hebdomadaire déterministe à estimer par des
+indicatrices.
+
+# Validation : les résidus sont-ils un bruit blanc ?
+
+## Le test de Box-Pierce
+
+On teste
+$$
+H_0:\ \rho_\varepsilon(1)=\dots=\rho_\varepsilon(m)=0
+\quad\text{contre}\quad H_1:\ \exists\,h\le m,\ \rho_\varepsilon(h)\ne0 .
+$$
+La statistique de Box-Pierce est
+$$
+Q_{BP}(m)=n\sum_{h=1}^{m}\hat\rho^{\,2}(h),\qquad
+\hat\rho(h)=\frac{\sum_{t=h+1}^{n}\hat\varepsilon_t\hat\varepsilon_{t-h}}{\sum_{t=1}^{n}\hat\varepsilon_t^2}.
+$$
+
+<div class="resultat">
+**Proposition 8 (loi asymptotique).** Si les $\varepsilon_t$ sont i.i.d.
+centrés, de variance $\sigma^2$ et de moment d'ordre 4 fini, alors
+$\sqrt n\,(\hat\rho(1),\dots,\hat\rho(m))\xrightarrow{\ \mathcal L\ }\mathcal N(0,I_m)$,
+donc $Q_{BP}(m)\xrightarrow{\ \mathcal L\ }\chi^2(m)$. Si les $\hat\varepsilon_t$
+sont les résidus d'un ARMA dont on a estimé $k$ coefficients, on a
+$Q_{BP}(m)\xrightarrow{\ \mathcal L\ }\chi^2(m-k)$ (Box et Pierce, 1970).
+</div>
+
+<div class="preuve">
+*Démonstration (cas des vrais bruits).* Posons
+$\hat\gamma(h)=\frac1n\sum_t\varepsilon_t\varepsilon_{t-h}$. Les termes
+$Z_t^{(h)}=\varepsilon_t\varepsilon_{t-h}$, pour $h\ge1$, sont des
+**différences de martingale** :
+$\mathbb E[Z_t^{(h)}\mid\varepsilon_{t-1},\varepsilon_{t-2},\dots]=\varepsilon_{t-h}\,\mathbb E[\varepsilon_t]=0$.
+Leurs covariances valent
+$$
+\mathbb E[Z^{(h)}_tZ^{(\ell)}_t]=\mathbb E[\varepsilon_t^2]\,\mathbb E[\varepsilon_{t-h}\varepsilon_{t-\ell}]=\sigma^4\,\mathbb 1\{h=\ell\}.
+$$
+Le TCL pour les différences de martingale, appliqué au vecteur
+$(Z^{(1)}_t,\dots,Z^{(m)}_t)$, donne
+$\sqrt n\,(\hat\gamma(1),\dots,\hat\gamma(m))\to\mathcal N(0,\sigma^4I_m)$.
+Comme $\hat\gamma(0)\to\sigma^2$ presque sûrement (loi des grands nombres), le
+lemme de Slutsky conduit à $\sqrt n\,\hat\rho(h)=\sqrt n\,\hat\gamma(h)/\hat\gamma(0)\to\mathcal N(0,1)$,
+avec des composantes indépendantes. Une somme de $m$ carrés de
+$\mathcal N(0,1)$ indépendantes suit une loi $\chi^2(m)$, et l'application
+continue $v\mapsto\|v\|^2$ préserve la convergence en loi. $\square$
+
+*Correction du nombre de degrés de liberté.* Lorsqu'on remplace
+$\varepsilon_t$ par les résidus $\hat\varepsilon_t$, l'estimation des $k$
+paramètres ARMA impose approximativement $k$ contraintes linéaires sur le
+vecteur $\sqrt n\,\hat\rho$. Ce vecteur vit alors asymptotiquement dans un
+sous-espace de dimension $m-k$, d'où la loi $\chi^2(m-k)$. Dans `Box.test`,
+c'est l'argument `fitdf = k`.
+</div>
+
+On rejette $H_0$ au niveau 5 % si $Q_{BP}(m)>\chi^2_{0{,}95}(m-k)$,
+c'est-à-dire si la $p$-valeur est $<0{,}05$. Le test de **Ljung-Box**
+$Q_{LB}=n(n+2)\sum_h\hat\rho^2(h)/(n-h)$ a la même loi limite et est un peu
+plus précis à distance finie. Avec $n\approx`r fmt(sum(fen))`$, les deux tests
+sont presque identiques, et on donne les deux. On choisit
+$m\in\{7,14,21,28\}$ : des multiples de la période, assez grands pour
+couvrir un mois, et tels que $m>k$.
+
+```{r box-pierce}
+r <- residuals(fit)
+tests <- do.call(rbind, lapply(c(7, 14, 21, 28), function(m) {
+  bp <- Box.test(r, lag = m, type = "Box-Pierce", fitdf = k_arma)
+  lb <- Box.test(r, lag = m, type = "Ljung-Box",  fitdf = k_arma)
+  data.frame(m = m, ddl = m - k_arma,
+             `Q Box-Pierce` = round(bp$statistic, 2), `p Box-Pierce` = signif(bp$p.value, 3),
+             `Q Ljung-Box`  = round(lb$statistic, 2), `p Ljung-Box`  = signif(lb$p.value, 3),
+             `Bruit blanc (5 %)` = ifelse(bp$p.value > 0.05, "oui", "non"), check.names = FALSE)
+}))
+kable(tests, row.names = FALSE, caption = "Tests de blancheur des résidus (apprentissage 2017-2024)")
+blanc <- all(tests$`p Box-Pierce` > 0.05)
+```
+
+```{r acf-residus, fig.height=4.5}
+ggAcf(r, lag.max = 42) + labs(title = "ACF des résidus", x = "Retard (jours)") + theme_projet()
+```
+
+**Conclusion du test.** `r if (blanc) paste0("Pour tous les retards testés, la $p$-valeur de Box-Pierce dépasse 5 % (minimum : ", fmt(min(tests[["p Box-Pierce"]]), 3), "). On ne rejette donc pas l'hypothèse de bruit blanc : la dynamique des erreurs est entièrement captée par le modèle, et celui-ci est **valide**.") else paste0("Au moins un retard donne une $p$-valeur inférieure à 5 % (minimum : ", signif(min(tests[["p Box-Pierce"]]), 3), "). Le modèle retenu est le meilleur de la grille, mais la blancheur n'est pas atteinte à tous les retards.")`
+
+## Autres hypothèses
+
+```{r normalite, fig.height=4}
+par(mfrow = c(1, 2), mar = c(4, 4, 3, 1))
+hist(r, breaks = 80, col = "#cde2fb", border = "white", main = "Distribution des résidus", xlab = "MW")
+qqnorm(r, pch = 20, cex = 0.4); qqline(r, col = ORANGE)
+par(mfrow = c(1, 1))
+c(aplatissement = mean((r - mean(r))^4) / var(r)^2)
+```
+
+Les résidus ont des **queues plus épaisses** qu'une loi normale (aplatissement
+$>3$), à cause de quelques jours atypiques. Cela **n'invalide pas** le test de
+Box-Pierce : la proposition 8 demande seulement un moment d'ordre 4 fini, pas
+la normalité. En revanche, les intervalles de prévision gaussiens sont un peu
+trop étroits pour les jours extrêmes. On mesure donc leur couverture réelle
+sur le test.
+
+# Évaluation sur le test (2025-2026)
+
+```{r prevision}
+met <- function(p, nom) data.frame(Modèle = nom, `MAE (MW)` = round(mean(abs(p - obs))),
+  `RMSE (MW)` = round(sqrt(mean((p - obs)^2))), `MAPE (%)` = round(100 * mean(abs(p - obs) / obs), 2),
+  `Biais (%)` = round(100 * mean((p - obs) / obs), 2), check.names = FALSE)
+
+# J+1 : filtre de Kalman de 2017 à fin 2026, coefficients estimés sur 2017-2024 (pas de réestimation)
+p_j1  <- prev_j1(fit, debut, cols)
+# Long horizon : 688 jours d'un coup à partir du 31/12/2024 (température réalisée)
+p_lg  <- forecast(fit, xreg = X[te, cols, drop = FALSE], level = c(80, 95))
+
+rbind(met(d$prevision_j1[te], "Prévision RTE J-1"),
+      met(p_j1, "SARIMAX, J+1"),
+      met(as.numeric(p_lg$mean), "SARIMAX, 688 jours d'un coup")) |>
+  kable(caption = "Erreurs sur le test")
+
+sig <- sqrt(fit$sigma2)
+c(couverture80_J1 = mean(abs(obs - p_j1) < qnorm(0.90)  * sig),
+  couverture95_J1 = mean(abs(obs - p_j1) < qnorm(0.975) * sig))
+```
+
+```{r graphique-zoom}
+data.frame(date = d$date[te], Observé = obs, `SARIMAX J+1` = p_j1,
+           `RTE J-1` = d$prevision_j1[te], check.names = FALSE) |>
+  filter(date >= as.Date("2025-12-01"), date <= as.Date("2026-02-28")) |>
+  tidyr::pivot_longer(-date) |>
+  ggplot(aes(date, value / 1000, colour = name)) + geom_line(linewidth = 0.6) +
+  scale_colour_manual(values = c("Observé" = ENCRE, "SARIMAX J+1" = BLEU, "RTE J-1" = ORANGE), name = NULL) +
+  labs(title = "Hiver 2025-2026 : prévision du lendemain", x = NULL, y = "GW") + theme_projet()
+```
+
+# Conclusion
+
+Le SARIMAX retenu réunit trois composantes :
+
+- la **différenciation hebdomadaire** $\Delta_7$, qui retire le cycle de la
+  semaine (propositions 1 et 2) ;
+- une **régression** qui décrit le cycle annuel (Fourier, proposition 3), la
+  température, le calendrier et les ruptures, avec des coefficients lisibles en
+  MW (proposition 4) ;
+- des **erreurs SARIMA** pour la dynamique résiduelle.
+
+Ses résidus ont été soumis au test de Box-Pierce aux retards 7, 14, 21 et 28
+(proposition 8), et le verdict figure dans la section 7.1. Le terme MA libre au retard 6 (proposition 7), le traitement des jours atypiques et l'estimation sur 2017-2024 ont été nécessaires pour l'obtenir.
+
+Le modèle a deux limites :
+
+- Il utilise la **température réalisée**, alors qu'en exploitation il faudrait
+  une prévision météo. La comparaison avec RTE est donc favorable au modèle.
+- Le décalage « sobriété » est supposé **permanent** alors que la
+  consommation s'est en partie redressée en 2025. Cela explique la légère
+  sous-prévision à long horizon.
+
+# Références
+
+- Box, G. E. P., & Pierce, D. A. (1970). Distribution of residual
+  autocorrelations in autoregressive-integrated moving average time series
+  models. *JASA*, 65(332), 1509–1526.
+- Ljung, G. M., & Box, G. E. P. (1978). On a measure of lack of fit in time
+  series models. *Biometrika*, 65(2), 297–303.
+- Brockwell, P. J., & Davis, R. A. (2016). *Introduction to Time Series and
+  Forecasting* (3ᵉ éd.). Springer.
+
+```{r sauvegarde, include=FALSE}
+# Résultats réutilisés par la présentation Beamer (presentation_sarimax.Rmd)
+dir.create("outputs/sarimax", recursive = TRUE, showWarnings = FALSE)
+saveRDS(list(d = d, X = X, cols = cols, ao = ao, fit = fit, fit12 = fit12, f0 = f0,
+             ORD = ORD, SORD = SORD, ZMA = ZMA, k_arma = k_arma, nom_choix = nom_choix,
+             tab_ordres = tab_ordres, tests = tests, grille = grille, alpha_opt = alpha_opt,
+             s_opt = s_opt, co = co, se = se, te = te, tr = tr, fen = fen, obs = obs,
+             p_j1 = p_j1, p_lg = p_lg, debut = debut,
+             p_j1_12 = prev_j1(fit12, min(d$date), cols12)),
+        "outputs/sarimax/resultats.rds")
+```

@@ -1,0 +1,639 @@
+---
+title: "Prévision de la consommation électrique journalière en France"
+subtitle: "SARIMAX, TBATS et CatBoost : de la donnée brute à l'aide à la décision"
+author: "Projet Advanced Time Series -- ENSAI 3A"
+date: "`r format(Sys.Date(), '%d/%m/%Y')`"
+output:
+  beamer_presentation:
+    theme: "metropolis"
+    latex_engine: xelatex
+    slide_level: 2
+    keep_tex: true
+    fig_caption: false
+header-includes:
+  - \usepackage{booktabs}
+  - \usepackage{amsmath,amssymb}
+  - \setbeamertemplate{frame footer}{Prévision de la consommation électrique}
+  - \AtBeginSection{}
+  - \newcommand{\bb}{\mathbb}
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE, message = FALSE, warning = FALSE,
+                      fig.width = 7.5, fig.height = 3.4, dpi = 200, fig.align = "center",
+                      out.width = "100%")
+suppressPackageStartupMessages({
+  library(dplyr); library(tidyr); library(lubridate); library(ggplot2); library(forecast)
+  library(knitr); library(kableExtra); library(timeDate)
+})
+source("R/00_theme.R")
+theme_set(theme_projet(10))
+fmt <- function(x, d = 0) format(round(x, d), big.mark = " ", decimal.mark = ",", nsmall = d)
+pct <- function(x, d = 2) paste0(fmt(x, d), " \\%")
+# Résultats : modele_sarimax_final.Rmd puis R/04_tbats_catboost.R
+R  <- readRDS("outputs/sarimax/resultats.rds"); list2env(R, environment())
+TB <- readRDS("outputs/tbats/resultats.rds")
+CB <- readRDS("outputs/catboost/resultats.rds")
+y  <- d$consommation
+mape <- function(p) round(100 * mean(abs(p - obs) / obs), 2)
+tabl <- function(x, fs = 8, ...) kbl(x, format = "latex", booktabs = TRUE, linesep = "", ...) |>
+  kable_styling(latex_options = c("scale_down", "hold_position"), font_size = fs)
+pmin_bp <- function(p) signif(min(p), 2)
+oui <- function(p) ifelse(min(p) > 0.05, "oui", "non")
+COUL <- c(Observé = ENCRE, SARIMAX = BLEU, TBATS = AQUA, CatBoost = ORANGE, `RTE J-1` = NEUTRE)
+```
+
+# 1. Prétraitement
+
+## Les données et leur nettoyage
+
+\footnotesize
+\begin{columns}[T]
+\begin{column}{0.55\textwidth}
+\textbf{Sources} : RTE (consommation, prévision J-1), Météo-France (températures de 8 villes, pondérées), calendrier des fériés.
+
+\vspace{2mm}
+\textbf{Contrôles} :
+\begin{itemize}
+\item `r fmt(nrow(d) + 4)` jours consécutifs, sans doublon ni date manquante ;
+\item 4 températures manquantes (les derniers jours) : exclues de l'évaluation ;
+\item énergie (GWh) = puissance × nombre d'heures : elle baisse mécaniquement les jours à 23 h. On modélise donc la \textbf{puissance moyenne} (MW).
+\end{itemize}
+\end{column}
+\begin{column}{0.42\textwidth}
+\footnotesize
+\begin{tabular}{ll}
+\toprule
+Variable & Unité \\
+\midrule
+consommation & MW \\
+prévision J-1 RTE & MW \\
+temp. moy / min / max & °C \\
+férié & 0/1 \\
+\bottomrule
+\end{tabular}
+
+\vspace{3mm}
+Pas de normalisation : les modèles linéaires gardent des coefficients en MW, et les arbres sont insensibles à l'échelle.
+\end{column}
+\end{columns}
+
+# 2. Analyse exploratoire
+
+## Tendance, ruptures et saison annuelle
+
+```{r serie}
+ggplot(d, aes(date, consommation / 1000)) + geom_line(colour = BLEU, linewidth = 0.25) +
+  annotate("rect", xmin = as.Date("2020-03-17"), xmax = as.Date("2020-05-10"), ymin = -Inf, ymax = Inf,
+           alpha = 0.2, fill = ORANGE) +
+  geom_vline(xintercept = as.Date(c("2022-10-01", "2025-01-01")), linetype = 2, colour = ENCRE2) +
+  annotate("text", x = as.Date(c("2020-04-10", "2022-10-01", "2025-01-01")), y = 93,
+           label = c("Covid", "sobriété", "test"), hjust = c(0.5, -0.1, -0.1), size = 3) +
+  labs(x = NULL, y = "GW")
+```
+
+\small Pic en hiver (chauffage électrique) et creux en août. La tendance est légèrement décroissante, avec deux **ruptures de niveau** : le Covid et la sobriété.
+
+## Deux saisonnalités
+
+```{r saisons, fig.height=3.2}
+jours <- c("lun", "mar", "mer", "jeu", "ven", "sam", "dim")
+g1 <- d |> mutate(j = factor(jours[dow], levels = jours)) |>
+  ggplot(aes(j, consommation / 1000)) + geom_boxplot(fill = "#cde2fb", outlier.size = 0.2) +
+  labs(title = "Hebdomadaire (période 7)", x = NULL, y = "GW")
+g2 <- d |> mutate(mo = factor(month(d$date), labels = c("j","f","m","a","m","j","j","a","s","o","n","d"))) |>
+  ggplot(aes(mo, consommation / 1000)) + geom_boxplot(fill = "#cde2fb", outlier.size = 0.2) +
+  labs(title = "Annuelle (période 365,25)", x = NULL, y = "GW")
+g1 + g2
+```
+
+\small Le dimanche retire environ 7 GW. Entre janvier et août, l'écart atteint environ 30 GW. Un modèle de prévision doit donc traiter **deux périodes, dont une non entière**.
+
+## La température, variable explicative principale
+
+```{r thermo, fig.height=3.1}
+ggplot(d, aes(temp_moy, consommation / 1000)) + geom_point(alpha = 0.08, size = 0.3, colour = BLEU) +
+  geom_smooth(colour = ORANGE, se = FALSE, linewidth = 0.8) + geom_vline(xintercept = c(s_opt, 22), linetype = 2) +
+  annotate("text", x = c(s_opt, 22), y = 92, label = c(paste0("s = ", s_opt, " °C"), "22 °C"), hjust = -0.1, size = 3) +
+  labs(x = "Température moyenne France (°C)", y = "GW")
+```
+
+\small La relation est **non linéaire** : une pente d'environ 2 GW/°C sous `r s_opt` °C, un plateau, puis une légère remontée au-delà de 22 °C (climatisation).
+
+## Stationnarité et autocorrélations
+
+```{r acf, fig.height=2.3}
+a1 <- ggAcf(y, lag.max = 30) + labs(title = "ACF de la série brute", x = "retard")
+a2 <- ggAcf(diff(log(y), 7), lag.max = 30) + labs(title = "ACF de log C après différence à 7 jours", x = "retard")
+a1 + a2
+```
+
+```{r tests}
+read.csv("outputs/arima/tests_stationnarite.csv", check.names = FALSE)[c(1, 4), c(1, 2, 4, 6)] |>
+  setNames(c("Série", "ADF (tau)", "p ADF", "p KPSS")) |> tabl(fs = 7, row.names = FALSE)
+```
+
+\small Pics tous les 7 jours, qui disparaissent après $\Delta_7$. Les tests ADF et KPSS concluent tous deux à la stationnarité de $\Delta_7\log C_t$.
+
+# 3. Feature engineering
+
+## Variables construites (`r length(cols)` au total)
+
+\scriptsize
+\renewcommand{\arraystretch}{1.15}
+\begin{tabular}{p{1.9cm}p{5.6cm}p{2.5cm}}
+\toprule
+\textbf{Famille} & \textbf{Variables} & \textbf{Rôle} \\
+\midrule
+Température & $\mathrm{HDD}_t=(s-T_t)^+$, $\mathrm{HDD}^L_t=(s-\tilde T_t)^+$, $\mathrm{CDD}_t=(T_t-22)^+$ & effet non linéaire, avec seuils \\
+Inertie & $\tilde T_t=\alpha\tilde T_{t-1}+(1-\alpha)T_t$ & bâtiments \\
+Interactions & $\mathrm{HDD}^L_t\times\text{week-end}$, $\mathrm{HDD}^L_t\times\text{sobriété}$ & effet du froid variable \\
+Fériés & une indicatrice \textbf{par férié} (11), veille, vendredi de l'Ascension, pont & chaque férié a son effet \\
+Fêtes & Noël (24/12--02/01), lendemains de fête & activité réduite \\
+Ruptures & confinement, déconfinement, sobriété & changements de niveau \\
+Saison & $\sin(\omega_k\tau_t),\cos(\omega_k\tau_t)$, $\omega_k=\frac{2\pi k}{365{,}25}$, $k\le4$ & cycle annuel \\
+Jours atypiques & `r length(ao)` indicatrices $\bb 1\{t=t_0\}$ & analyse d'intervention \\
+\bottomrule
+\end{tabular}
+
+\vspace{1mm}
+\footnotesize Pour CatBoost : jour de la semaine et mois en \textbf{catégorielles}, températures brutes (les arbres trouvent eux-mêmes les seuils), retards $C_{t-1}$ et $C_{t-7}$.
+
+## Réglage de la température sur la validation 2024
+
+```{r grille, fig.height=2.5}
+grille |> ggplot(aes(factor(alpha), MAPE_2024, colour = factor(s), group = factor(s))) +
+  geom_line() + geom_point(size = 2) +
+  scale_colour_manual(values = c(BLEU, ORANGE, AQUA), name = "seuil s (°C)") +
+  labs(x = expression(alpha), y = "MAPE 2024 (%)")
+```
+
+\small On retient $\alpha=`r alpha_opt`$ (demi-vie de `r fmt(log(0.5)/log(alpha_opt), 1)` jour) et $s=`r s_opt`$ °C. Les écarts entre les combinaisons sont faibles, donc le choix est **robuste**.
+
+## Jours atypiques : analyse d'intervention
+
+$$
+C_t=x_t^\top\beta+\omega\,\bb 1\{t=t_0\}+u_t
+$$
+\small Détection itérative : $|\hat\varepsilon_t|>3{,}5\,\hat\sigma_{\text{rob}}$, avec $\hat\sigma_{\text{rob}}=1{,}4826\cdot\mathrm{MAD}(\hat\varepsilon)$, un écart-type insensible aux valeurs extrêmes.
+
+```{r ao, fig.height=2}
+r0 <- residuals(f0); s_rob <- 1.4826 * mad(r0)
+data.frame(date = d$date[fen], r = as.numeric(r0)) |>
+  ggplot(aes(date, r / 1000)) + geom_line(colour = NEUTRE, linewidth = 0.2) +
+  geom_hline(yintercept = c(-3.5, 3.5) * s_rob / 1000, linetype = 2, colour = ORANGE) +
+  geom_point(data = ~ filter(.x, abs(r) > 3.5 * s_rob), colour = ROUGE, size = 1) +
+  labs(x = NULL, y = "résidu (GW)")
+```
+
+\small Un résidu énorme isolé gonfle toutes les autocorrélations et fausse le test de blancheur. Ici, `r length(ao)` jours (lendemains de fête, ponts officieux) reçoivent leur propre indicatrice.
+
+# 4. Choix des modèles
+
+## Trois familles complémentaires
+
+\footnotesize
+\begin{tabular}{p{1.8cm}p{3.2cm}p{2.7cm}p{2.5cm}}
+\toprule
+& \textbf{SARIMAX} & \textbf{TBATS} & \textbf{CatBoost} \\
+\midrule
+Famille & régression + série temporelle & lissage exponentiel & apprentissage (boosting) \\
+Semaine & $\Delta_7$ + SARMA & Fourier (période 7) & catégorielle + retards \\
+Année & Fourier & Fourier (365,25) & jour de l'année \\
+Température & degrés-jours (linéaire) & \textbf{non} & brute (non linéaire) \\
+Atout & interprétable (MW) & automatique, multi-saisons & non-linéarités apprises \\
+Limite & formes imposées & univarié & n'extrapole pas \\
+\bottomrule
+\end{tabular}
+
+\vspace{3mm}
+\small Pour chaque modèle, une règle commune : **les erreurs doivent être un bruit blanc** (test de Box-Pierce). Sinon, l'information qu'elles contiennent est modélisée par un SARMA.
+
+# 5. Découpage des données
+
+## Un découpage strictement chronologique
+
+```{r decoupage, fig.height=1.6}
+data.frame(debut = as.Date(c("2012-01-01", "2024-01-01", "2017-01-01", "2025-01-01")),
+           fin   = as.Date(c("2023-12-31", "2024-12-31", "2024-12-31", "2026-11-19")),
+           role  = c("Réglage (apprentissage)", "Réglage (validation)", "Estimation finale", "Test"),
+           ligne = c("Réglage", "Réglage", "Final", "Final")) |>
+  ggplot(aes(xmin = debut, xmax = fin, ymin = 0, ymax = 1, fill = role)) +
+  geom_rect(colour = "white") + facet_grid(ligne ~ ., switch = "y") +
+  scale_fill_manual(values = c(BLEU, NEUTRE, AQUA, ORANGE), name = NULL) +
+  scale_x_date(date_breaks = "2 years", date_labels = "%Y") +
+  theme(axis.text.y = element_blank(), panel.grid = element_blank(), legend.position = "top",
+        strip.text.y.left = element_text(angle = 0)) + labs(x = NULL)
+```
+
+\small
+\begin{itemize}
+\item \textbf{Réglages} (lissage, seuil, nombre d'arbres) : apprentissage 2012-2023, validation 2024.
+\item \textbf{Estimation finale} : 2017-2024 pour SARIMAX et TBATS (période homogène), 2012-2024 pour CatBoost.
+\item \textbf{Test unique} : 688 jours, du 01/01/2025 au 19/11/2026, jamais utilisé pour un choix.
+\item Deux usages : \textbf{J+1}, où la veille est connue, et \textbf{long horizon}, 688 jours prévus d'un coup.
+\end{itemize}
+
+# 6. Entraînement et validation
+
+## SARIMAX : écriture du modèle
+
+$$
+\boxed{\;C_t=x_t^\top\beta+u_t,\qquad \phi(B)\,\Phi(B^7)\,(1-B^7)\,u_t=\theta(B)\,\Theta(B^7)\,\varepsilon_t\;}
+$$
+
+\footnotesize
+\begin{itemize}
+\item $\phi(B)=1-\phi_1B$, $\Phi(B^7)=1-\Phi_1B^7$, $\Theta(B^7)=1+\Theta_1B^7$ ;
+\item $\theta(B)=1+\theta_1B+\theta_6B^6$ : un \textbf{MA creux}, où seul le retard 6 est ajouté ;
+\item $x_t$ : les `r length(cols)` variables, dont chaque $\beta_j$ se lit \textbf{en MW} ;
+\item maximum de vraisemblance (Kalman) sur 2017-2024, $n=`r sum(fen)`$ : des \textbf{moindres carrés généralisés}.
+\end{itemize}
+
+\textbf{Pourquoi $\Delta_7$ ?}
+\begin{itemize}
+\item Le modèle équivaut à $\Delta_7C_t=(\Delta_7x_t)^\top\beta+w_t$, où $w_t$ est un ARMA stationnaire.
+\item Une variable 7-périodique vérifie $\Delta_7z_t=0$ : elle est \textbf{non identifiable}, d'où l'absence d'indicatrices de jour.
+\item $\Delta_7\sin(\omega\tau_t)=2\sin(\tfrac{7\omega}{2})\cos(\cdot)\neq0$ : le Fourier reste identifiable.
+\end{itemize}
+
+## SARIMAX : pourquoi un terme au retard 6 ?
+
+```{r acf6, fig.height=1.8}
+a <- acf(residuals(f0), lag.max = 21, plot = FALSE)
+data.frame(h = 1:21, acf = a$acf[-1]) |>
+  ggplot(aes(h, acf)) + geom_hline(yintercept = 0) +
+  geom_hline(yintercept = c(-1, 1) * 1.96 / sqrt(length(residuals(f0))), linetype = 2, colour = BLEU) +
+  geom_segment(aes(xend = h, yend = 0), colour = ifelse(1:21 == 6, ROUGE, ENCRE2), linewidth = 0.8) +
+  labs(x = "retard", y = "ACF", title = "Résidus du SARIMA(1,0,1)(1,1,1)7 multiplicatif")
+```
+
+\small
+\textbf{Proposition.} Pour $(1+\theta B)(1+\Theta B^7)\varepsilon_t$, on a $\gamma(6)=\sigma^2\theta\Theta$, donc
+$\rho(6)=\frac{\theta\Theta}{(1+\theta^2)(1+\Theta^2)}=\rho(1)\rho(7)$ : cette autocorrélation \textbf{n'est pas libre}.
+
+Avec $\Theta\approx-1$, le modèle impose $\rho(6)\approx0$, ce que les données contredisent. On libère donc **un seul** coefficient $\theta_6$.
+
+## SARIMAX : choix des ordres et de la période
+
+```{r ordres}
+tab_ordres |> mutate(across(starts_with("p BP"), ~ format(.x, digits = 2)),
+                     admissible = ifelse(admissible, "oui", "non")) |> tabl(fs = 7, row.names = FALSE)
+bp_p <- function(f, k) sapply(c(7, 14, 21, 28), function(m) Box.test(residuals(f), lag = m, type = "Box-Pierce", fitdf = k)$p.value)
+data.frame(Période = c("2012-2024", "2017-2024"), n = c(sum(tr), sum(fen)),
+           rbind(signif(bp_p(fit12, k_arma), 2), signif(bp_p(fit, k_arma), 2)),
+           c(mape(p_j1_12), mape(p_j1))) |>
+  setNames(c("Période", "n", "p BP7", "p BP14", "p BP21", "p BP28", "MAPE J+1 (%)")) |> tabl(fs = 7, row.names = FALSE)
+```
+
+\footnotesize Un modèle est admissible si Box-Pierce donne $p>0{,}05$ aux retards 7 à 28, puis on prend le **BIC minimal**. La période 2017-2024 est plus homogène et prévoit mieux. *Réserve* : le test est moins puissant quand $n$ est plus petit.
+
+## SARIMAX : coefficients estimés (MW)
+
+```{r coefs}
+lib <- c(ar1 = "$\\phi_1$", ma1 = "$\\theta_1$", ma6 = "$\\theta_6$", sar1 = "$\\Phi_1$", sma1 = "$\\Theta_1$",
+         hdd = "HDD (jour)", hdd_l = "HDD lissé", cdd = "CDD", hddl_we = "HDD lissé × week-end",
+         hddl_sob = "HDD lissé × sobriété", sobriete = "Sobriété", covid1 = "Confinement",
+         noel = "Noël", pont = "Pont", veille_ferie = "Veille de férié", mai1 = "1er mai",
+         aout15 = "15 août", noel25 = "25 décembre", ascension = "Ascension")
+k <- intersect(names(lib), names(co))
+tab_co <- data.frame(Paramètre = unname(lib[k]), Estimation = round(co[k], 2), t = round(co[k] / se[k], 1))
+mini <- function(x) kbl(x, format = "latex", booktabs = TRUE, linesep = "", escape = FALSE, row.names = FALSE) |>
+  kable_styling(font_size = 7, latex_options = "hold_position")
+moitie <- ceiling(nrow(tab_co) / 2)
+```
+
+\begin{columns}[T]
+\begin{column}{0.48\textwidth}
+```{r coefs1, results="asis"}
+mini(tab_co[1:moitie, ])
+```
+\end{column}
+\begin{column}{0.48\textwidth}
+```{r coefs2, results="asis"}
+mini(tab_co[(moitie + 1):nrow(tab_co), ])
+```
+\end{column}
+\end{columns}
+
+\vspace{1mm}
+\small Chaque degré-jour sous `r s_opt` °C ajoute `r fmt(co["hdd"] + co["hdd_l"])` MW, et le 1er mai retire `r fmt(-co["mai1"])` MW. Toutes les racines inverses sont dans le cercle unité : le modèle est stationnaire et inversible.
+
+## TBATS : écriture du modèle
+
+\footnotesize
+$$
+\begin{aligned}
+C_t &= \ell_{t-1}+\phi\,b_{t-1}+s^{(7)}_{t-1}+s^{(365{,}25)}_{t-1}+d_t,\qquad d_t\sim\mathrm{ARMA}(p,q)\\
+\ell_t &= \ell_{t-1}+\phi\,b_{t-1}+\alpha\,d_t,\qquad b_t=(1-\phi)b+\phi\,b_{t-1}+\beta\,d_t\\
+s^{(m)}_t &= \textstyle\sum_{j=1}^{k_m}s^{(m)}_{j,t},\qquad \lambda_j=\tfrac{2\pi j}{m}
+\end{aligned}
+$$
+$$
+\begin{pmatrix}s_{j,t}\\ s^*_{j,t}\end{pmatrix}=
+\begin{pmatrix}\cos\lambda_j & \sin\lambda_j\\ -\sin\lambda_j & \cos\lambda_j\end{pmatrix}
+\begin{pmatrix}s_{j,t-1}\\ s^*_{j,t-1}\end{pmatrix}+\begin{pmatrix}\gamma_1\\ \gamma_2\end{pmatrix}d_t
+$$
+
+\begin{itemize}
+\item Chaque harmonique est une \textbf{rotation} d'angle $\lambda_j$ : sans bruit, $s_{j,t}=A\cos\lambda_jt+B\sin\lambda_jt$, de période $m/j$. Le bruit $\gamma\,d_t$ fait évoluer l'amplitude et la phase.
+\item Une période non entière (365,25) se traite sans difficulté. Le cycle annuel coûte $2k$ paramètres au lieu de 364.
+\item Le modèle retenu par l'AIC est \textbf{`r as.character(TB$tb)`}.
+\end{itemize}
+
+## TBATS : décomposition estimée (2017-2024)
+
+```{r tbats-comp, fig.height=3.3}
+cp <- as.data.frame(unclass(TB$composantes)); cp$date <- d$date[fen]
+sa <- grep("season", names(cp), value = TRUE)
+g1 <- ggplot(cp, aes(date)) + geom_line(aes(y = level / 1000), colour = AQUA, linewidth = 0.4) +
+  labs(title = "Niveau", x = NULL, y = "GW")
+g2 <- ggplot(cp, aes(date, .data[[sa[2]]] / 1000)) + geom_line(colour = AQUA, linewidth = 0.4) +
+  labs(title = "Saison annuelle (365,25 j)", x = NULL, y = "GW")
+g3 <- cp |> filter(date >= as.Date("2024-01-08"), date < as.Date("2024-02-05")) |>
+  ggplot(aes(date, .data[[sa[1]]] / 1000)) + geom_line(colour = AQUA, linewidth = 0.5) + geom_point(colour = AQUA, size = 0.8) +
+  labs(title = "Saison hebdomadaire (4 semaines)", x = NULL, y = "GW")
+(g1 / g2) | g3
+```
+
+## TBATS : diagnostic et correction des erreurs
+
+\footnotesize
+\begin{columns}[T]
+\begin{column}{0.55\textwidth}
+\textbf{Diagnostic.} Le TBATS seul ne passe pas Box-Pierce (plus petit $p$ : `r pmin_bp(TB$bp_brut)`). Ses erreurs sont corrélées à $`r fmt(TB$cor_temp, 2)`$ avec l'écart de température à la normale : TBATS est \textbf{univarié}, et il ignore aussi les fériés.
+
+\vspace{1mm}
+\textbf{Correction.} Les erreurs à un pas $e_t$ sont modélisées par une régression `r TB$correction` à erreurs SARMA :
+\begin{align*}
+e_t&=z_t^\top\gamma+\nu_t\\
+\phi_e(B)\Phi_e(B^7)\,\nu_t&=\theta_e(B)\Theta_e(B^7)\,\eta_t\\
+\hat C_{t|t-1}&=\hat C^{\text{TBATS}}_{t|t-1}+\hat e_{t|t-1}
+\end{align*}
+Les ordres SARMA sont choisis par Box-Pierce puis BIC : \textbf{`r TB$sarma$ordre`}.
+\end{column}
+\begin{column}{0.42\textwidth}
+```{r tbats-bp}
+data.frame(m = c(7, 14, 21, 28), `TBATS seul` = signif(TB$bp_brut, 2), `corrigé` = signif(TB$bp_final, 2),
+           check.names = FALSE) |> tabl(fs = 8, row.names = FALSE, caption = "p-valeurs de Box-Pierce")
+```
+\vspace{1mm}
+Bruit blanc après correction : \textbf{`r oui(TB$bp_final)`}.
+\end{column}
+\end{columns}
+
+## CatBoost : écriture du modèle
+
+\footnotesize
+\textbf{Gradient boosting} : $F_0=\bar z$ et $F_m=F_{m-1}+\eta\,h_m$, où $h_m$ est un arbre ajusté sur les résidus $r_i=z_i-F_{m-1}(x_i)$. C'est une descente de gradient de la perte $\tfrac12(z-F)^2$. La valeur d'une feuille vaut $w^\star_j=\frac{\sum_{i\in R_j}r_i}{|R_j|+\lambda}$ (régularisation ridge).
+
+\textbf{Spécificités de CatBoost.}
+\begin{itemize}
+\item \textbf{Boosting ordonné} : le résidu de $i$ est calculé par un modèle qui n'a pas vu $i$. Cela supprime le biais de prédiction, car en échantillon $\bb E[(C_i-\bar C)^2]=\sigma^2(1-\tfrac1n)<\sigma^2(1+\tfrac1n)$ hors échantillon.
+\item Statistiques cibles ordonnées pour les catégorielles : pas de fuite de la cible.
+\item \textbf{Arbres symétriques} : la même coupure à chaque niveau, donc $D$ choix au lieu de $2^D-1$.
+\end{itemize}
+
+\textbf{Cible.} Pour J+1, on prédit $z_t=C_t-C_{t-7}$ puis $\hat C_t=C_{t-7}+\hat z_t$ : une rupture de niveau n'affecte alors que 7 jours. Pour le long horizon, on prédit $C_t$ directement.
+
+## CatBoost : réglage, importance et effet appris
+
+```{r cb-imp, fig.height=2.9}
+g1 <- CB$importance |> slice_max(importance, n = 10) |>
+  ggplot(aes(reorder(variable, importance), importance)) + geom_col(fill = ORANGE, width = 0.6) +
+  coord_flip() + labs(title = "Importance (J+1)", x = NULL, y = "%")
+g2 <- CB$shap_temp |> ggplot(aes(temp, shap / 1000)) + geom_point(alpha = 0.1, size = 0.3, colour = BLEU) +
+  geom_smooth(se = FALSE, colour = ORANGE, linewidth = 0.8) +
+  labs(title = "SHAP de la température lissée", x = "°C", y = "GW")
+g1 + g2
+```
+
+\small Le nombre d'arbres est fixé par **arrêt précoce** sur 2024 (`r CB$M_z` arbres pour J+1, `r CB$M_l` pour le long horizon), avec une profondeur de 6 et un taux de 0,03. Le modèle **retrouve seul** le seuil de chauffage et la remontée due à la climatisation.
+
+## CatBoost : vérification des hypothèses
+
+\scriptsize
+\begin{tabular}{p{4cm}p{5.8cm}c}
+\toprule
+\textbf{Hypothèse} & \textbf{Vérification} & \textbf{OK ?} \\
+\midrule
+Pas de fuite & découpage chronologique, retards connus la veille & oui \\
+Pas d'extrapolation & `r fmt(CB$hors_domaine, 1)` \% des jours de test hors du domaine de température & oui \\
+Pas de surapprentissage & MAPE : apprentissage `r fmt(CB$mape_appr, 2)` \%, validation `r fmt(CB$mape_val, 2)` \%, test `r fmt(mape(CB$j1_brut), 2)` \% & oui \\
+Erreurs centrées & test de Student, $p=`r fmt(CB$biais_p, 2)`$ & `r ifelse(CB$biais_p > 0.05, "oui", "non")` \\
+Erreurs blanches (avant correction) & Box-Pierce, plus petit $p$ = `r pmin_bp(CB$bp_brut)` & non \\
+Erreurs blanches (après SARMA `r CB$sarma$ordre`) & Box-Pierce sur 2024, plus petit $p$ = `r pmin_bp(CB$bp_final)` & `r oui(CB$bp_final)` \\
+Couverture des intervalles à 95 \% & conformes par saison : `r fmt(100 * CB$couverture95, 1)` \% (hiver `r fmt(100 * CB$couverture_hiv, 1)` \%) & `r ifelse(abs(CB$couverture95 - 0.95) < 0.02, "oui", "proche")` \\
+\bottomrule
+\end{tabular}
+
+\vspace{1mm}
+\footnotesize Intervalles **conformes** : $\hat q$ est le quantile $\lceil(n+1)(1-a)\rceil/n$ des erreurs absolues de 2024. Si les erreurs sont échangeables, $\bb P(C\in\hat C\pm\hat q)\ge1-a$, par un argument de rang uniforme.
+
+## Validation commune : le test de Box-Pierce
+
+\small
+$$
+H_0:\rho_\varepsilon(1)=\dots=\rho_\varepsilon(m)=0
+$$
+$$
+Q_{BP}(m)=n\sum_{h=1}^{m}\hat\rho^{\,2}(h)\xrightarrow[H_0]{\mathcal L}\chi^2(m-k)
+$$
+
+\footnotesize
+\textit{Preuve.} TCL martingale sur $\varepsilon_t\varepsilon_{t-h}$, puis Slutsky : $\sqrt n\,\hat\rho(h)\to\mathcal N(0,1)$ ; $k$ paramètres ARMA retirent $k$ degrés de liberté.
+
+```{r bp-commun}
+data.frame(m = c(7, 14, 21, 28),
+           SARIMAX = signif(tests$`p Box-Pierce`, 2),
+           `TBATS + SARMA` = signif(TB$bp_final, 2),
+           `CatBoost + SARMA` = signif(CB$bp_final, 2), check.names = FALSE) |>
+  tabl(fs = 8, row.names = FALSE)
+```
+
+\footnotesize Bruit blanc au seuil de 5 \% : SARIMAX **`r oui(tests[["p Box-Pierce"]])`**, TBATS + SARMA **`r oui(TB$bp_final)`**, CatBoost + SARMA **`r oui(CB$bp_final)`**.
+
+# 7. Métriques d'évaluation
+
+## Définitions et résultats sur le test
+
+\footnotesize
+$$
+\mathrm{MAE}=\tfrac1n\sum|C_t-\hat C_t|,\qquad \mathrm{MSE}=\tfrac1n\sum(C_t-\hat C_t)^2
+$$
+$$
+\mathrm{RMSE}=\sqrt{\mathrm{MSE}},\qquad \mathrm{MAPE}=\tfrac{100}{n}\sum\tfrac{|C_t-\hat C_t|}{C_t}
+$$
+
+```{r metriques}
+met <- function(p, nom, h) data.frame(Horizon = h, Modèle = nom, `MAE (MW)` = round(mean(abs(p - obs))),
+  `RMSE (MW)` = round(sqrt(mean((p - obs)^2))), `MAPE (%)` = mape(p),
+  `Biais (%)` = round(100 * mean((p - obs) / obs), 2), check.names = FALSE)
+tab_m <- rbind(met(d$prevision_j1[te], "Prévision RTE J-1", "J+1"),
+      met(p_j1, "SARIMAX", "J+1"), met(TB$j1, "TBATS + SARMA", "J+1"), met(CB$j1, "CatBoost + SARMA", "J+1"),
+      met(as.numeric(p_lg$mean), "SARIMAX", "688 j"), met(TB$long, "TBATS + SARMA", "688 j"),
+      met(CB$long, "CatBoost (niveau)", "688 j"))
+tabl(tab_m, fs = 8, row.names = FALSE)
+```
+
+\footnotesize La RMSE pénalise les grosses erreurs (sécurité du réseau) ; un biais négatif est une **sous-prévision**.
+
+## Erreur selon le type de jour (J+1)
+
+```{r erreurs-type, fig.height=2.9}
+type <- with(d[te, ], case_when(ferie | (month(date) == 12 & day(date) >= 24) ~ "Férié / Noël",
+                                dow >= 6 ~ "Week-end", temp_moy < 5 ~ "Jour ouvré froid", TRUE ~ "Jour ouvré"))
+data.frame(type, SARIMAX = abs(p_j1 - obs) / obs, TBATS = abs(TB$j1 - obs) / obs,
+           CatBoost = abs(CB$j1 - obs) / obs, `RTE J-1` = abs(d$prevision_j1[te] - obs) / obs, check.names = FALSE) |>
+  pivot_longer(-type) |> group_by(type, name) |> summarise(MAPE = 100 * mean(value), .groups = "drop") |>
+  ggplot(aes(type, MAPE, fill = name)) + geom_col(position = "dodge", width = 0.7) +
+  scale_fill_manual(values = COUL, name = NULL) + labs(x = NULL, y = "MAPE (%)") + theme(legend.position = "top")
+```
+
+\small Les **fériés** restent la principale difficulté, avec peu d'exemples par an. Le froid, lui, est bien capté dès que la température est dans le modèle.
+
+# 8. Prévisions
+
+## Prévision du lendemain : hiver 2025-2026
+
+```{r zoom, fig.height=3.3}
+data.frame(date = d$date[te], Observé = obs, SARIMAX = p_j1, TBATS = TB$j1, CatBoost = CB$j1,
+           `RTE J-1` = d$prevision_j1[te], check.names = FALSE) |>
+  filter(date >= as.Date("2025-12-01"), date <= as.Date("2026-02-28")) |>
+  pivot_longer(-date) |> mutate(name = factor(name, levels = names(COUL))) |>
+  ggplot(aes(date, value / 1000, colour = name)) + geom_line(linewidth = 0.45) +
+  scale_colour_manual(values = COUL, name = NULL) + labs(x = NULL, y = "GW") + theme(legend.position = "top")
+```
+
+## Long horizon : 688 jours d'un coup
+
+```{r long, fig.height=3.3}
+data.frame(date = d$date[te], Observé = obs, SARIMAX = as.numeric(p_lg$mean), TBATS = TB$long,
+           CatBoost = CB$long) |>
+  pivot_longer(-date) |> mutate(name = factor(name, levels = names(COUL))) |>
+  ggplot(aes(date, value / 1000, colour = name)) + geom_line(linewidth = 0.3) +
+  scale_colour_manual(values = COUL, name = NULL) + labs(x = NULL, y = "GW") + theme(legend.position = "top")
+```
+
+\small Sans la température, TBATS prévoit un **hiver moyen**. SARIMAX et CatBoost suivent les vagues de froid, à condition de connaître la température, réalisée ici ou prévue par Météo-France en pratique.
+
+## Prévision future : fin 2026, par scénario de température
+
+```{r futur, fig.height=2.9}
+construire_X <- function(dd, alpha = alpha_opt, s = s_opt, K = 4) {
+  tl <- dd$temp_moy; for (i in 2:nrow(dd)) tl[i] <- alpha * tl[i - 1] + (1 - alpha) * dd$temp_moy[i]
+  m <- month(dd$date); j <- day(dd$date); fer <- dd$ferie; md <- format(dd$date, "%m-%d")
+  an <- unique(year(dd$date)); we <- as.numeric(dd$dow >= 6); hl <- pmax(s - tl, 0)
+  sob <- as.numeric(dd$date >= as.Date("2022-10-01"))
+  fx <- c(an1 = "01-01", mai1 = "05-01", mai8 = "05-08", juil14 = "07-14", aout15 = "08-15",
+          nov1 = "11-01", nov11 = "11-11", noel25 = "12-25")
+  t <- as.numeric(dd$date - as.Date("2012-01-01"))
+  four <- do.call(cbind, lapply(1:K, function(k) cbind(sin(2*pi*k*t/365.25), cos(2*pi*k*t/365.25))))
+  colnames(four) <- paste0(rep(c("S", "C"), K), rep(1:K, each = 2))
+  cbind(sapply(fx, function(x) as.numeric(md == x & dd$dow <= 5)),
+        sapply(list(paques = EasterMonday(an), ascension = Ascension(an), pentecote = PentecostMonday(an)),
+               function(v) as.numeric(dd$date %in% as.Date(v))),
+        veille_ferie = as.numeric(lead(fer, 1, FALSE) & dd$dow <= 5 & !fer),
+        vendredi_ascension = as.numeric(dd$date %in% (as.Date(Ascension(an)) + 1)),
+        pont = as.numeric(!fer & ((dd$dow == 5 & lag(fer, 1, FALSE)) | (dd$dow == 1 & lead(fer, 1, FALSE)))),
+        noel = as.numeric((m == 12 & j >= 24) | (m == 1 & j <= 2)),
+        lendemain_fete = as.numeric(md %in% c("12-26", "01-02")),
+        hdd = pmax(s - dd$temp_moy, 0), hdd_l = hl, cdd = pmax(dd$temp_moy - 22, 0),
+        covid1 = 0, covid2 = 0, sobriete = sob, hddl_we = hl * we, hddl_sob = hl * sob, four)
+}
+fut <- data.frame(date = seq(max(d$date) + 1, as.Date("2026-12-31"), by = "day"))
+an_f <- 2026
+fer_f <- as.Date(c(paste0(an_f, c("-11-01", "-11-11", "-12-25"))))
+normales <- d |> filter(year(date) <= 2025) |> mutate(doy = pmin(yday(date), 365)) |>
+  group_by(doy) |> summarise(tn = mean(temp_moy))
+fut <- fut |> mutate(doy = pmin(yday(date), 365), dow = wday(date, week_start = 1), ferie = date %in% fer_f) |>
+  left_join(normales, by = "doy")
+tout <- d$date >= debut
+plein <- Arima(ts(y[tout], frequency = 7), xreg = X[tout, cols, drop = FALSE], model = fit)
+scen <- lapply(c(Froid = -3, Normal = 0, Doux = 3), function(dT) {
+  dd <- bind_rows(d |> select(date, temp_moy, ferie, dow), fut |> transmute(date, temp_moy = tn + dT, ferie, dow))
+  Xf <- construire_X(dd)[(nrow(d) + 1):nrow(dd), , drop = FALSE]
+  Xf <- cbind(Xf, matrix(0, nrow(Xf), length(ao), dimnames = list(NULL, ao)))[, cols, drop = FALSE]
+  fc <- forecast(plein, xreg = Xf, level = 95)
+  data.frame(date = fut$date, prev = as.numeric(fc$mean), lo = as.numeric(fc$lower), hi = as.numeric(fc$upper))
+})
+bind_rows(scen, .id = "scénario") |>
+  ggplot(aes(date, prev / 1000, colour = scénario)) +
+  geom_ribbon(data = scen$Normal, aes(date, ymin = lo / 1000, ymax = hi / 1000), inherit.aes = FALSE,
+              fill = BLEU, alpha = 0.12) +
+  geom_line(data = d |> filter(date >= as.Date("2026-09-15")), aes(date, consommation / 1000),
+            inherit.aes = FALSE, colour = ENCRE, linewidth = 0.4) +
+  geom_line(linewidth = 0.6) + scale_colour_manual(values = c(Froid = BLEU, Normal = ENCRE2, Doux = ORANGE), name = NULL) +
+  labs(x = NULL, y = "GW", subtitle = "SARIMAX : normales de saison ± 3 °C, bande à 95 % pour le scénario normal") +
+  theme(legend.position = "top")
+```
+
+\small En exploitation, les scénarios sont remplacés par les **prévisions d'ensemble de Météo-France**. Un écart de 3 °C représente environ `r fmt(3 * (co["hdd"] + co["hdd_l"]) / 1000, 1)` GW en hiver.
+
+# 9. Optimisation et aide à la décision
+
+## Combien produire ? Le problème du vendeur de journaux
+
+\footnotesize On produit $q$ face à une demande aléatoire $C$ : chaque MW produit en trop coûte $c_o$, chaque MW manquant coûte $c_u$ (achat en urgence, délestage).
+$$
+\mathcal C(q)=c_o\,\bb E[(q-C)^+]+c_u\,\bb E[(C-q)^+],\qquad \mathcal C'(q)=c_oF(q)-c_u(1-F(q))
+$$
+$$
+\mathcal C'(q^\star)=0\ \Longrightarrow\ \boxed{q^\star=F^{-1}\!\Big(\frac{c_u}{c_u+c_o}\Big)}
+$$
+
+```{r newsvendor}
+c_o <- 40; c_u <- 150; tau <- c_u / (c_u + c_o)
+sig <- sqrt(fit$sigma2)
+q_opt <- p_j1 + qnorm(tau) * sig
+cout <- function(q) sum(c_o * pmax(q - obs, 0) + c_u * pmax(obs - q, 0)) / 1e6
+data.frame(Stratégie = c("Produire la prévision RTE", "Produire la prévision SARIMAX",
+                         sprintf("Produire le quantile %.0f %% (SARIMAX)", 100 * tau)),
+           `Coût total sur le test (M€)` = round(c(cout(d$prevision_j1[te]), cout(p_j1), cout(q_opt)), 1),
+           check.names = FALSE) |> tabl(fs = 8, row.names = FALSE)
+```
+
+\footnotesize Avec $c_o=`r c_o`$ et $c_u=`r c_u`$ €/MWh, la production optimale est le **quantile `r round(100 * tau)` %** : il faut produire $\hat C+`r fmt(qnorm(tau), 2)`\,\hat\sigma$, soit environ `r fmt(qnorm(tau) * sig)` MW de plus que la prévision. La décision repose sur la **loi** de la prévision, et pas seulement sur sa moyenne.
+
+## Planifier la production et le réseau
+
+\footnotesize
+\begin{columns}[T]
+\begin{column}{0.42\textwidth}
+\textbf{Court terme (J+1)}
+\begin{itemize}
+\item engagement des centrales au quantile optimal ;
+\item marge de sécurité : la borne haute à 95 \%, soit $\pm$`r fmt(1.96 * sig)` MW ;
+\item alerte si la borne haute dépasse la capacité disponible.
+\end{itemize}
+
+\textbf{Moyen terme (semaines)}
+\begin{itemize}
+\item scénarios de température : préparer la pointe d'un hiver froid ;
+\item planifier la maintenance pendant les creux prévus.
+\end{itemize}
+\end{column}
+\begin{column}{0.55\textwidth}
+```{r pointe, fig.width=4.5, fig.height=3.6}
+data.frame(date = d$date[te], prev = p_j1, hi = p_j1 + 1.96 * sig, obs = obs) |>
+  filter(date >= as.Date("2026-01-01"), date <= as.Date("2026-02-15")) |>
+  ggplot(aes(date)) + geom_ribbon(aes(ymin = (prev - 1.96 * sig) / 1000, ymax = hi / 1000), fill = BLEU, alpha = 0.15) +
+  geom_line(aes(y = prev / 1000), colour = BLEU) + geom_point(aes(y = obs / 1000), size = 0.6) +
+  labs(x = NULL, y = "GW", title = "Janvier 2026 : J+1 et marge à 95 %")
+```
+\end{column}
+\end{columns}
+
+# Conclusion
+
+## À retenir
+
+\footnotesize
+\begin{itemize}
+\item La consommation est pilotée par la \textbf{température}, le \textbf{calendrier} et \textbf{deux saisonnalités}. Le feature engineering (degrés-jours, inertie, fériés détaillés, intervention) est décisif.
+\item \textbf{SARIMAX} : le meilleur compromis. Il est interprétable (coefficients en MW), ses résidus sont blancs sans correction, et il obtient `r pct(mape(p_j1))` à J+1 contre `r pct(mape(d$prevision_j1[te]))` pour RTE.
+\item \textbf{TBATS} : automatique et adapté aux saisons multiples, mais univarié. Ses erreurs portent la trace de la météo et des fériés, et il faut une correction `r TB$correction` pour les traiter (`r pct(mape(TB$j1))` à J+1, bruit blanc : `r oui(TB$bp_final)`).
+\item \textbf{CatBoost} : il apprend les non-linéarités. Cible $\Delta_7$, SARMA et intervalles conformes rendent ses hypothèses vérifiables (`r pct(mape(CB$j1))` à J+1).
+\item \textbf{Limites} : la température utilisée est la température réalisée, la rupture « sobriété » est supposée permanente, et les fériés restent les jours les plus difficiles.
+\item \textbf{Décision} : produire un \textbf{quantile} de la prévision, pas sa moyenne.
+\end{itemize}

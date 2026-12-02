@@ -1,0 +1,204 @@
+---
+title: "Fiche de soutenance : formules et arguments clés"
+subtitle: "Prévision de la consommation électrique journalière -- SARIMAX, TBATS, CatBoost"
+output:
+  pdf_document:
+    latex_engine: xelatex
+    number_sections: true
+geometry: "a4paper, margin=1.8cm"
+fontsize: 12pt
+header-includes:
+  - \usepackage{multicol}
+  - \usepackage{amsmath,amssymb}
+  - \usepackage{booktabs}
+  - \setlength{\columnsep}{0.6cm}
+  - \usepackage{titlesec}
+  - \titlespacing*{\section}{0pt}{6pt}{3pt}
+  - \titlespacing*{\subsection}{0pt}{4pt}{2pt}
+  - \setlength{\parskip}{2pt}
+  - \newcommand{\bb}{\mathbb}
+  - \newcommand{\bcols}{\begin{multicols}{2}}
+  - \newcommand{\ecols}{\end{multicols}}
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE, message = FALSE, warning = FALSE)
+suppressPackageStartupMessages({ library(forecast) })
+R  <- readRDS("outputs/sarimax/resultats.rds"); list2env(R, environment())
+TB <- readRDS("outputs/tbats/resultats.rds"); CB <- readRDS("outputs/catboost/resultats.rds")
+fmt  <- function(x, d = 0) format(round(x, d), big.mark = " ", decimal.mark = ",", nsmall = d)
+mape <- function(p) round(100 * mean(abs(p - obs) / obs), 2)
+pm   <- function(p) fmt(min(p), 2)
+```
+
+\bcols
+
+# Données et protocole
+
+- **Variable** : $C_t$, la puissance moyenne journalière en MW (RTE, de 2012 à novembre 2026). On évite l'énergie, qui baisse mécaniquement les jours de 23 h.
+- **Découpage chronologique** :
+  - réglages : apprentissage 2012-2023, validation 2024 ;
+  - estimation : 2017-2024 ;
+  - **test unique** : 01/01/2025 -- 19/11/2026 (688 jours).
+- **Deux usages** :
+  - **J+1** : la veille est connue ; c'est la référence RTE ;
+  - **long horizon** : 688 jours d'un coup, avec seulement le calendrier et la température.
+- **Réserve à toujours citer** : on utilise la température **réalisée**, alors que RTE ne dispose que d'une prévision météo.
+
+# Faits de l'analyse exploratoire
+
+- **Deux saisonnalités** : hebdomadaire (le dimanche retire environ 7 GW) et annuelle (période 365,25, environ 30 GW d'amplitude).
+- **Thermosensibilité non linéaire** : environ 2 GW par °C sous $s=`r s_opt`$ °C, un plateau, puis une remontée au-delà de 22 °C.
+- **Ruptures** : le Covid (2020) et la sobriété (depuis octobre 2022).
+- **Stationnarité** : $\Delta_7\log C_t$ est stationnaire. L'ADF rejette la racine unitaire et le KPSS ne rejette pas la stationnarité.
+
+# Feature engineering
+
+- Température lissée (inertie des bâtiments) : $\tilde T_t=\alpha\tilde T_{t-1}+(1-\alpha)T_t$, avec $\alpha=`r alpha_opt`$ (demi-vie de `r fmt(log(.5)/log(alpha_opt),1)` jour).
+- Degrés-jours : $\mathrm{HDD}_t=(s-T_t)^+$, $\mathrm{HDD}^L_t=(s-\tilde T_t)^+$ et $\mathrm{CDD}_t=(T_t-22)^+$. Ils **linéarisent** l'effet de seuil.
+- Interactions : $\mathrm{HDD}^L\times$week-end et $\mathrm{HDD}^L\times$sobriété.
+- Calendrier : **un effet par férié**, plus veille, pont, vendredi de l'Ascension, Noël et lendemains de fête.
+- Saison annuelle (Fourier) : $\sin(\omega_k\tau_t)$, $\cos(\omega_k\tau_t)$, avec $\omega_k=2\pi k/365{,}25$ et $k\le4$.
+- **Intervention** : $\omega\,\bb 1\{t=t_0\}$ pour les jours où $|\hat\varepsilon_t|>3{,}5\,\hat\sigma_{\text{rob}}$, avec $\hat\sigma_{\text{rob}}=1{,}4826\,\mathrm{MAD}$ ; `r length(ao)` jours sont concernés.
+- **Pourquoi ?** Un résidu énorme isolé gonfle toutes les $\hat\rho(h)$ et fausse Box-Pierce.
+
+# SARIMAX : régression à erreurs SARIMA
+
+$$C_t=x_t^\top\beta+u_t,\quad \phi(B)\Phi(B^7)(1-B^7)u_t=\theta(B)\Theta(B^7)\varepsilon_t$$
+avec $\phi(B)=1-\phi_1B$, $\Phi=1-\Phi_1B^7$, $\Theta=1+\Theta_1B^7$, et le MA creux $\theta(B)=1+\theta_1B+\theta_6B^6$. Il y a `r k_arma` paramètres ARMA et `r length(cols)` régresseurs, estimés sur 2017-2024 ($n=`r sum(fen)`$).
+
+**P1 (équivalence).** Le modèle s'écrit aussi $\Delta_7C_t=(\Delta_7x_t)^\top\beta+w_t$, où $w_t$ est un ARMA stationnaire. *Preuve :* $\Delta_7$ est linéaire et commute avec les polynômes en $B$.
+
+**P2 (pas d'indicatrices de jour).** Si $z_t$ est 7-périodique, $\Delta_7z_t=z_t-z_{t-7}=0$. La colonne de $\Delta_7X$ est alors nulle, et $\tilde X^\top\tilde X$ est singulière : le coefficient n'est **pas identifiable**.
+
+**P3 (le Fourier reste identifiable).** $\Delta_7\sin(\omega\tau)=2\sin(\tfrac{7\omega}2)\cos(\omega(\tau-\tfrac72))\neq0$, car $7\omega/2\in]0,\pi[$ pour $k\le4$.
+
+**P4 (lecture en MW).** $\partial\,\bb E[C_t\mid x_t]/\partial x_{j,t}=\beta_j$. Par exemple, un degré-jour ajoute `r fmt(co["hdd"]+co["hdd_l"])` MW et le 1er mai retire `r fmt(-co["mai1"])` MW.
+
+**P5 (pourquoi $\theta_6$).** Pour $(1+\theta B)(1+\Theta B^7)\varepsilon_t$, on a $c=(1,\theta,\Theta,\theta\Theta)$ aux retards $(0,1,7,8)$ et $\gamma(h)=\sigma^2\sum_kc_kc_{k+h}$. Donc $\gamma(6)=\sigma^2\theta\Theta$ et $\rho(6)=\rho(1)\rho(7)$ : ce retard n'est **pas libre**. Avec $\Theta\approx-1$, le modèle impose $\rho(6)\approx0$, ce que les données contredisent.
+
+**Estimation.** Maximum de vraisemblance gaussienne calculé par le filtre de Kalman, $-2\log L=\sum_t[\log 2\pi v_t+\nu_t^2/v_t]$. À paramètres ARMA fixés, c'est un estimateur des moindres carrés généralisés : $\hat\beta=(\tilde X^\top\Gamma^{-1}\tilde X)^{-1}\tilde X^\top\Gamma^{-1}\Delta_7C$.
+
+**Choix.** Un modèle est admissible si Box-Pierce donne $p>0{,}05$ aux retards 7, 14, 21 et 28, puis on retient le **BIC** minimal, $-2\log L+k\log n$. Le BIC pénalise plus que l'AIC dès que $n\ge8$.
+
+**Période 2017-2024.** Elle est plus homogène, et elle donne une MAPE J+1 de `r fmt(mape(p_j1),2)` % contre `r fmt(mape(p_j1_12),2)` % pour 2012-2024. *Honnêteté :* le test est aussi moins puissant quand $n$ est plus petit.
+
+**Stationnarité et inversibilité.** Les racines inverses sont dans le cercle unité. La racine MA saisonnière est proche de 1 ($\Theta_1\approx$ `r fmt(co["sma1"],2)`), ce qui est classique après $\Delta_7$.
+
+**Principaux coefficients estimés** (en MW, avec la statistique $t$) :
+
+```{r coefs, results="asis"}
+lib <- c(ar1 = "$\\phi_1$", ma1 = "$\\theta_1$", ma6 = "$\\theta_6$", sar1 = "$\\Phi_1$", sma1 = "$\\Theta_1$",
+         hdd = "HDD (jour)", hdd_l = "HDD lissé", cdd = "CDD", hddl_sob = "HDD lissé × sobriété",
+         sobriete = "Sobriété", covid1 = "Confinement", noel = "Noël", pont = "Pont", mai1 = "1er mai",
+         noel25 = "25 décembre")
+k <- intersect(names(lib), names(co))
+cat("\\begin{center}\\small\\begin{tabular}{lrr}\\toprule Paramètre & Estimation & $t$ \\\\ \\midrule\n")
+cat(paste0(lib[k], " & ", format(round(co[k], 2), big.mark = " "), " & ", round(co[k] / se[k], 1), " \\\\"), sep = "\n")
+cat("\\bottomrule\\end{tabular}\\end{center}\n")
+```
+
+# Prévision optimale et intervalles
+
+**Proposition.** $\bb E[(C-g)^2]=\bb E[(C-m)^2]+\bb E[(m-g)^2]$ avec $m=\bb E[C\mid\mathcal I_n]$, car le terme croisé est nul. La meilleure prévision est donc **l'espérance conditionnelle**.
+
+Pour le SARIMAX : $\hat C_{n+h|n}=x_{n+h}^\top\hat\beta+\bb E[u_{n+h}\mid\mathcal I_n]$ et $\mathrm{Var}(e_{n+h})=\sigma^2\sum_{j<h}\psi_j^2$, où les $\psi_j$ viennent de la forme MA($\infty$). Avec $D=1$, les $\psi_j$ ne tendent pas vers 0, et l'intervalle **s'élargit sans borne**.
+
+# Test de Box-Pierce (validité)
+
+$H_0:\rho(1)=\dots=\rho(m)=0$, avec la statistique $Q_{BP}(m)=n\sum_{h\le m}\hat\rho^2(h)\to\chi^2(m-k)$.
+
+*Preuve.*
+
+- $Z^{(h)}_t=\varepsilon_t\varepsilon_{t-h}$ est une différence de martingale, car $\bb E[Z_t\mid\text{passé}]=\varepsilon_{t-h}\bb E\varepsilon_t=0$.
+- Ses covariances valent $\bb E[Z^{(h)}Z^{(\ell)}]=\sigma^4\bb 1\{h=\ell\}$.
+- Le TCL martingale donne $\sqrt n\hat\gamma(h)\to\mathcal N(0,\sigma^4)$, avec des composantes indépendantes.
+- Comme $\hat\gamma(0)\to\sigma^2$, le lemme de Slutsky donne $\sqrt n\hat\rho(h)\to\mathcal N(0,1)$, donc $Q\to\chi^2(m)$.
+- Estimer $k$ coefficients ARMA impose $k$ contraintes, d'où $\chi^2(m-k)$ (`fitdf = k`).
+
+Le test demande un moment d'ordre 4 fini, **pas** la normalité. Le test de Ljung-Box $n(n+2)\sum\hat\rho^2/(n-h)$ a la même loi limite.
+
+**Résultat du SARIMAX :** $p$ = `r paste(fmt(tests[["p Box-Pierce"]],2), collapse=" / ")` aux retards 7, 14, 21 et 28. On ne rejette pas $H_0$ : les résidus sont un **bruit blanc**.
+
+# TBATS
+
+$$C_t=\ell_{t-1}+\phi b_{t-1}+\textstyle\sum_i s^{(i)}_{t-1}+d_t,\quad d_t\sim\mathrm{ARMA}$$
+$\ell_t=\ell_{t-1}+\phi b_{t-1}+\alpha d_t$ et $b_t=(1-\phi)b+\phi b_{t-1}+\beta d_t$. Chaque harmonique est une **rotation** :
+$$\binom{s_{j,t}}{s^*_{j,t}}=\begin{pmatrix}\cos\lambda_j&\sin\lambda_j\\-\sin\lambda_j&\cos\lambda_j\end{pmatrix}\binom{s_{j,t-1}}{s^*_{j,t-1}}+\binom{\gamma_1}{\gamma_2}d_t$$
+avec $\lambda_j=2\pi j/m$.
+
+*Preuve de la rotation.* Avec $u_t=s_{j,t}+is^*_{j,t}$, on a $u_t=u_{t-1}e^{-i\lambda}$, donc $s_{j,t}=A\cos\lambda t+B\sin\lambda t$, de période $m/j$.
+
+**Base de Fourier.** Les vecteurs $\cos(2\pi jt/m)$ et $\sin(2\pi jt/m)$, pour $0<j<m/2$, sont orthogonaux, car $\sum_t e^{2i\pi\ell t/m}=0$. Ils engendrent toute suite périodique de somme nulle. Le cycle annuel coûte donc $2k$ paramètres au lieu de 364.
+
+**Forme espace-état.** $y_t=w'x_{t-1}+\varepsilon_t$ et $x_t=Fx_{t-1}+g\varepsilon_t$. La variance de prévision vaut $\sigma^2(1+\sum_{j<h}c_j^2)$, avec $c_j=w'F^{j-1}g$. Le modèle est stable si les valeurs propres de $F-gw'$ sont de module $<1$.
+
+**Modèle retenu :** `r as.character(TB$tb)`.
+
+- **Diagnostic :** les résidus ne sont **pas blancs** ($p_{\min}$ = `r pm(TB$bp_brut)`).
+- Les erreurs sont corrélées à $-0{,}32$ avec l'anomalie de température : TBATS est **univarié**.
+- **Correction :** les erreurs sont modélisées par une régression sur le calendrier et les écarts de température à la normale (normales calculées sur 2012-2024), à erreurs SARMA `r TB$sarma$ordre`. On obtient alors $p_{\min}$ = `r pm(TB$bp_final)` : **bruit blanc**.
+
+# CatBoost
+
+**Boosting.** $F_m=F_{m-1}+\eta h_m$, où $h_m$ est ajusté sur $r_i=z_i-F_{m-1}(x_i)$, qui vaut $-\nabla\tfrac12(z-F)^2$. La feuille optimale vaut $w^\star=\sum_{R_j}r_i/(|R_j|+\lambda)$ : c'est une régularisation ridge.
+
+**Biais de prédiction.** En échantillon, $\bb E(C_i-\bar C)^2=\sigma^2(1-\frac1n)$ ; hors échantillon, il vaut $\sigma^2(1+\frac1n)$. Le **boosting ordonné** calcule le résidu de $i$ avec un modèle qui n'a pas vu $i$, ce qui supprime ce biais. Les catégorielles sont codées par des statistiques cibles ordonnées, sans fuite de la cible. Les **arbres symétriques** font $D$ choix au lieu de $2^D-1$.
+
+**Cible $\Delta_7$ (J+1).** On prédit $\hat C_t=C_{t-7}+\hat z_t$. Si $\mu_t$ est constant par morceaux, $\mu_t-\mu_{t-7}=0$ sauf pendant les 7 jours qui suivent une rupture. L'arbre n'a donc plus de niveau à extrapoler.
+
+**Hypothèses vérifiées :**
+
+- pas de fuite : découpage chronologique ;
+- extrapolation négligeable : `r fmt(CB$hors_domaine,1)` % des jours de test hors du domaine de température ;
+- surapprentissage contenu : arrêt précoce sur 2024 ;
+- biais nul : $p$ = `r fmt(CB$biais_p,2)` ;
+- erreurs blanches **après** un SARMA `r CB$sarma$ordre` des erreurs : $p_{\min}$ = `r pm(CB$bp_final)`.
+
+**Intervalles conformes.** $\hat q$ est le $\lceil(n+1)(1-a)\rceil$-ième $|e_i|$ de calibration (2024), calculé par saison. Si les erreurs sont échangeables, $\bb P(C\in\hat C\pm\hat q)\ge1-a$, car le rang de $|e_{n+1}|$ suit une loi uniforme. La couverture sur le test vaut `r fmt(100*CB$couverture95,1)` %.
+
+# Résultats sur le test (MAPE)
+
+\begin{tabular}{lcc}
+\toprule
+Modèle & J+1 & 688 j \\
+\midrule
+RTE J-1 & `r fmt(mape(d$prevision_j1[te]),2)` \% & -- \\
+SARIMAX & `r fmt(mape(p_j1),2)` \% & `r fmt(mape(as.numeric(p_lg$mean)),2)` \% \\
+TBATS + SARMA & `r fmt(mape(TB$j1),2)` \% & `r fmt(mape(TB$long),2)` \% \\
+CatBoost + SARMA & `r fmt(mape(CB$j1),2)` \% & `r fmt(mape(CB$long),2)` \% \\
+\bottomrule
+\end{tabular}
+
+Les métriques utilisées sont $\mathrm{MAE}=\frac1n\sum|e_t|$, $\mathrm{RMSE}=\sqrt{\frac1n\sum e_t^2}$ et $\mathrm{MAPE}=\frac{100}n\sum|e_t|/C_t$.
+
+# Aide à la décision (newsvendor)
+
+$\mathcal C(q)=c_o\bb E(q-C)^++c_u\bb E(C-q)^+$, donc $\mathcal C'(q)=c_oF(q)-c_u(1-F(q))$. On en déduit $q^\star=F^{-1}\big(\frac{c_u}{c_u+c_o}\big)$ : il faut **produire un quantile**, pas la moyenne.
+
+Avec $c_o=40$ et $c_u=150$, on obtient $q^\star=\hat C+0{,}81\,\hat\sigma$.
+
+# Glossaire des tests utilisés
+
+- **ADF** (Dickey-Fuller augmenté) : on régresse $\Delta X_t=\alpha+\beta t+\gamma X_{t-1}+\sum\delta_i\Delta X_{t-i}+\varepsilon_t$, et on teste $H_0:\gamma=0$ (racine unitaire) contre $\gamma<0$. La statistique ne suit pas une loi de Student mais une **loi de Dickey-Fuller**.
+- **KPSS** : il teste l'hypothèse inverse, $H_0$ : la série est stationnaire. Combiner ADF et KPSS évite de conclure sur un seul test peu puissant.
+- **Box-Pierce / Ljung-Box** : ils testent la blancheur des résidus (section 6). $p>0{,}05$ signifie qu'on **ne rejette pas** le bruit blanc.
+- **Student sur les erreurs** : $H_0:\bb E[e_t]=0$. Il vérifie l'absence de biais de la prévision.
+- **Critères AIC et BIC** : ils comparent des modèles **de même différenciation** uniquement, car la vraisemblance porte sur la série transformée.
+
+# Points clés à dire à l'oral
+
+1. **Le fil rouge** : chaque modèle n'est accepté que si ses erreurs sont un **bruit blanc**. Sinon, il reste de l'information à exploiter.
+2. **SARIMAX** : on gagne en précision grâce au feature engineering, pas grâce à la complexité du modèle. Il n'a que 5 paramètres ARMA.
+3. **TBATS** : seul, il échoue au test **par construction**, car il ne voit ni la météo ni les fériés. Il ne passe qu'une fois ses erreurs corrigées par ces variables, ce qui justifie les variables exogènes.
+4. **CatBoost** : il est précis et apprend les non-linéarités, mais il faut une cible $\Delta_7$, une correction SARMA et des intervalles conformes pour **vérifier ses hypothèses**.
+5. **Honnêteté** : la température est réalisée, le choix de la période 2017 est discuté, et le test 2025-2026 est resté **intouché** pendant tous les réglages.
+
+# Questions probables
+
+- **Pourquoi 2017 ?** La période est homogène et prévoit mieux. Ce choix n'a pas été fait sur le test, et on le dit honnêtement.
+- **Pourquoi pas de log ?** Les effets sont additifs (le dimanche retire autant de MW en hiver qu'en été), et les coefficients se lisent en MW.
+- **Pourquoi pas un SARIMA de période 365 ?** Il faudrait 364 états initiaux, et la période réelle n'est pas entière. Le Fourier est plus parcimonieux.
+- **Le modèle bat-il vraiment RTE ?** À température réalisée, oui. En exploitation, il faudrait une prévision météo, ce qui coûte environ 2 GW par °C d'erreur.
+
+\ecols

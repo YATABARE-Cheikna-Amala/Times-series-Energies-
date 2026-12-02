@@ -1,14 +1,27 @@
-# Le dépôt ne contient que le Rmd, le thème et la base journalière
+# Le dépôt ne contient que les Rmd, les scripts, le thème et la base journalière
 /*
 !/.gitignore
 !/.gitattributes
 !/chargement_donnees.Rmd
 !/nouveau_rmarkdown_cheik.Rmd
+# Modèles retenus et livrables de soutenance
+!/modele_sarimax_final.Rmd
+!/presentation_projet.Rmd
+!/presentation_projet.pdf
+!/fiche_soutenance.Rmd
+!/fiche_soutenance.pdf
 !/R/
 /R/*
 !/R/00_theme.R
+!/R/04_tbats_catboost.R
 !/data/
 /data/*
 !/data/raw/
 /data/raw/*
 !/data/raw/conso_journaliere.csv
+# Tests de stationnarité lus par la présentation
+!/outputs/
+/outputs/*
+!/outputs/arima/
+/outputs/arima/*
+!/outputs/arima/tests_stationnarite.csv
